@@ -2,6 +2,9 @@ package com.smarttrip.booking.controller;
 
 import com.smarttrip.booking.dto.HotelResponse;
 import com.smarttrip.booking.service.HotelService;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -10,6 +13,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.math.BigDecimal;
 import java.util.List;
 
+@Tag(name = "Hotels", description = "Hotel catalogue")
 @RestController
 @RequestMapping("/api/core/hotels")
 public class HotelController {
@@ -20,8 +24,11 @@ public class HotelController {
         this.hotelService = hotelService;
     }
 
+    @Operation(summary = "Search hotels", description = "Both filters are optional. Results are sorted by price per night, cheapest first.")
     @GetMapping
-    public List<HotelResponse> search(@RequestParam(required = false) String city,
+    public List<HotelResponse> search(@Parameter(description = "City, case-insensitive", example = "Hammamet")
+                                      @RequestParam(required = false) String city,
+                                      @Parameter(description = "Maximum price per night in TND", example = "250")
                                       @RequestParam(required = false) BigDecimal maxPrice) {
         return hotelService.search(city, maxPrice);
     }

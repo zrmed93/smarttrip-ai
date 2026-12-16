@@ -37,6 +37,14 @@ public class Hotel {
         // for JPA
     }
 
+    public Hotel(String name, String city, Integer stars, BigDecimal pricePerNight, boolean freeCancellation) {
+        this.name = name;
+        this.city = city;
+        this.stars = stars;
+        this.pricePerNight = pricePerNight;
+        this.freeCancellation = freeCancellation;
+    }
+
     public Integer getId() { return id; }
     public String getName() { return name; }
     public String getCity() { return city; }

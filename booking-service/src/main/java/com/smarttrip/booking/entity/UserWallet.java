@@ -26,6 +26,12 @@ public class UserWallet {
         // for JPA
     }
 
+    public UserWallet(Integer userId, String fullName, BigDecimal balance) {
+        this.userId = userId;
+        this.fullName = fullName;
+        this.balance = balance;
+    }
+
     /** Domain operation: the wallet guards its own invariant (balance never negative). */
     public void debit(BigDecimal amount) {
         if (amount == null || amount.signum() <= 0) {

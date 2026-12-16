@@ -12,7 +12,6 @@ dist/
 target/
 *.jar
 *.war
-.mvn/
 
 # OS & IDEs
 .DS_Store

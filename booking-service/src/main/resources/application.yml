@@ -47,6 +47,16 @@ logging:
     # org.hibernate.orm.jdbc.bind: TRACE      # ...with its bound parameter values
     # org.springframework.amqp: DEBUG         # RabbitMQ publishing / topology
 
+# Swagger UI + OpenAPI spec, kept under /api/core so they also work through the Nginx gateway.
+springdoc:
+  api-docs:
+    path: /api/core/v3/api-docs
+  swagger-ui:
+    path: /api/core/swagger-ui.html
+    operations-sorter: method
+    tags-sorter: alpha
+  default-produces-media-type: application/json
+
 management:
   endpoints:
     web:
