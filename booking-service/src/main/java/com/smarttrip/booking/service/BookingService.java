@@ -1,0 +1,80 @@
+package com.smarttrip.booking.service;
+
+import com.smarttrip.booking.dto.BookingConfirmationResponse;
+import com.smarttrip.booking.dto.BookingRequest;
+import com.smarttrip.booking.dto.BookingResponse;
+import com.smarttrip.booking.entity.Booking;
+import com.smarttrip.booking.entity.Hotel;
+import com.smarttrip.booking.entity.UserWallet;
+import com.smarttrip.booking.event.BookingConfirmedEvent;
+import com.smarttrip.booking.exception.ResourceNotFoundException;
+import com.smarttrip.booking.repository.BookingRepository;
+import com.smarttrip.booking.repository.HotelRepository;
+import com.smarttrip.booking.repository.UserWalletRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class BookingService {
+
+    private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+
+    private final BookingRepository bookingRepository;
+    private final HotelRepository hotelRepository;
+    private final UserWalletRepository walletRepository;
+    private final ApplicationEventPublisher eventPublisher;
+
+    public BookingService(BookingRepository bookingRepository,
+                          HotelRepository hotelRepository,
+                          UserWalletRepository walletRepository,
+                          ApplicationEventPublisher eventPublisher) {
+        this.bookingRepository = bookingRepository;
+        this.hotelRepository = hotelRepository;
+        this.walletRepository = walletRepository;
+        this.eventPublisher = eventPublisher;
+    }
+
+    /**
+     * Validate balance, debit the wallet and persist the booking atomically.
+     * The wallet row is locked (SELECT ... FOR UPDATE) so concurrent bookings cannot overspend.
+     * BookingConfirmedEvent is handed to Spring's event bus here and sent to RabbitMQ after commit
+     * (see BookingEventPublisher); if anything throws, nothing is debited, saved or published.
+     */
+    @Transactional
+    public BookingConfirmationResponse createBooking(BookingRequest request) {
+        Hotel hotel = hotelRepository.findById(request.hotelId())
+                .orElseThrow(() -> new ResourceNotFoundException("Hotel", request.hotelId()));
+        UserWallet wallet = walletRepository.findByIdForUpdate(request.userId())
+                .orElseThrow(() -> new ResourceNotFoundException("Wallet", request.userId()));
+
+        BigDecimal totalCost = hotel.getPricePerNight().multiply(BigDecimal.valueOf(request.nights()));
+        wallet.debit(totalCost); // throws InsufficientFundsException -> rollback
+
+        Booking booking = bookingRepository.save(Booking.confirmed(wallet.getUserId(), hotel, request.nights(), totalCost));
+
+        eventPublisher.publishEvent(new BookingConfirmedEvent(
+                UUID.randomUUID(), booking.getBookingRef(), hotel.getName(), hotel.getCity(), booking.getNights()));
+
+        log.info("Booking {} confirmed: user={} hotel={} nights={} total={} TND remaining={} TND",
+                booking.getBookingRef(), wallet.getUserId(), hotel.getId(), booking.getNights(), totalCost, wallet.getBalance());
+
+        return new BookingConfirmationResponse(BookingResponse.from(booking), wallet.getBalance());
+    }
+
+    @Transactional(readOnly = true)
+    public List<BookingResponse> getBookingsForUser(Integer userId) {
+        if (!walletRepository.existsById(userId)) {
+            throw new ResourceNotFoundException("User", userId);
+        }
+        return bookingRepository.findAllByUserIdWithHotel(userId).stream()
+                .map(BookingResponse::from)
+                .toList();
+    }
+}
