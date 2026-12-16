@@ -133,7 +133,38 @@ services:
     networks:
       - smarttrip
 
-  # frontend and gateway are added in later milestones.
+  frontend:
+    build: ./frontend
+    container_name: smarttrip-frontend
+    restart: unless-stopped
+    # Not published on the host: the app is opened through the gateway (same origin as /api/*).
+    expose:
+      - "80"
+    networks:
+      - smarttrip
+
+  gateway:
+    image: nginx:alpine
+    container_name: smarttrip-gateway
+    restart: unless-stopped
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "${GATEWAY_PORT:-8000}:80"
+    depends_on:
+      frontend:
+        condition: service_healthy
+      booking-service:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - smarttrip
 
 volumes:
   postgres_data:

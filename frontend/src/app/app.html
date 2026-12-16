@@ -1,0 +1,34 @@
+<div class="min-h-screen bg-slate-50 font-sans text-slate-800">
+  <header class="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur">
+    <div class="mx-auto flex max-w-[1400px] items-center justify-between gap-4 px-4 py-3 lg:px-6">
+      <div class="flex items-center gap-2.5">
+        <span class="flex size-9 items-center justify-center rounded-xl bg-teal-600 text-lg text-white" aria-hidden="true">✈</span>
+        <div>
+          <h1 class="text-base font-bold leading-tight text-slate-900">SmartTrip AI</h1>
+          <p class="text-xs text-slate-500">Travel & Expense Concierge · Tunisia</p>
+        </div>
+      </div>
+      <span class="rounded-full px-3 py-1 text-xs font-medium" [class]="provider().tone" title="LLM provider used by ai-service">
+        {{ provider().label }}
+      </span>
+    </div>
+  </header>
+
+  <main class="mx-auto grid max-w-[1400px] gap-6 p-4 lg:grid-cols-[380px_minmax(0,1fr)] lg:p-6">
+    <aside class="space-y-6" aria-label="Wallet, policy and trips">
+      <app-wallet-card />
+      <app-policy-uploader />
+      <app-trips-list />
+    </aside>
+
+    <div class="min-w-0 space-y-6">
+      <!-- The AI SDK (ai + zod, ~200 kB) is only needed by the chat: load it as a separate chunk. -->
+      @defer (on idle) {
+        <app-chat-panel />
+      } @placeholder {
+        <div class="h-[560px] animate-pulse rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="Loading chat"></div>
+      }
+      <app-itinerary-panel />
+    </div>
+  </main>
+</div>
