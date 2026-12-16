@@ -10,7 +10,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-smarttrip}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smarttrip}
     ports:
-      - "5432:5432"
+      # Host port 5433: a native Windows PostgreSQL may already own 5432.
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro

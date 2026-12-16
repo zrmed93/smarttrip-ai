@@ -39,6 +39,14 @@ smarttrip:
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:4200}
 
+logging:
+  level:
+    com.smarttrip.booking: ${LOG_LEVEL:INFO}
+    # Uncomment while debugging:
+    # org.hibernate.SQL: DEBUG                # every SQL statement JPA sends
+    # org.hibernate.orm.jdbc.bind: TRACE      # ...with its bound parameter values
+    # org.springframework.amqp: DEBUG         # RabbitMQ publishing / topology
+
 management:
   endpoints:
     web:

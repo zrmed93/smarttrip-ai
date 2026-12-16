@@ -1,0 +1,96 @@
+# =============================================================================
+# booking-service manual tests - VS Code "REST Client" extension (humao.rest-client)
+# Click "Send Request" above each request. Requests are separated by ###.
+# =============================================================================
+
+# Direct to the service. Switch to the gateway later: http://localhost/api/core
+@base = http://localhost:8080/api/core
+@userId = 1
+
+### Health check
+GET http://localhost:8080/actuator/health
+
+# -----------------------------------------------------------------------------
+# Hotels
+# -----------------------------------------------------------------------------
+
+### All hotels (sorted by price)
+GET {{base}}/hotels
+
+### Filter by city (case-insensitive)
+GET {{base}}/hotels?city=djerba
+
+### Filter by city + max price per night
+GET {{base}}/hotels?city=Hammamet&maxPrice=200
+
+### Filter by max price only
+GET {{base}}/hotels?maxPrice=200
+
+# -----------------------------------------------------------------------------
+# Wallet
+# -----------------------------------------------------------------------------
+
+### Demo user wallet (Ahmed Ben Ali, 1500.00 TND at start)
+GET {{base}}/wallets/{{userId}}
+
+# -----------------------------------------------------------------------------
+# Bookings - happy path
+# -----------------------------------------------------------------------------
+
+### Book 3 nights at Les Orangers Garden Hotel (hotel 4, 160 TND/night = 480 TND)
+POST {{base}}/bookings
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "hotelId": 4,
+  "nights": 3
+}
+
+### My bookings (aiBriefing fills in once ai-service consumes the event)
+GET {{base}}/bookings/{{userId}}
+
+# -----------------------------------------------------------------------------
+# Error cases
+# -----------------------------------------------------------------------------
+
+### 422 Insufficient funds (Djerba Lagoon 420 TND x 10 nights = 4200 TND)
+POST {{base}}/bookings
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "hotelId": 7,
+  "nights": 10
+}
+
+### 404 Unknown hotel
+POST {{base}}/bookings
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "hotelId": 99,
+  "nights": 1
+}
+
+### 404 Unknown wallet
+GET {{base}}/wallets/42
+
+### 400 Validation errors (nights < 1, missing hotelId)
+POST {{base}}/bookings
+Content-Type: application/json
+
+{
+  "userId": {{userId}},
+  "nights": 0
+}
+
+### 400 Malformed JSON
+POST {{base}}/bookings
+Content-Type: application/json
+
+{ "userId": 1, "hotelId": 4, "nights": }
+
+### 400 Wrong type in query string
+GET {{base}}/hotels?maxPrice=cheap
