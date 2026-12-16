@@ -114,6 +114,8 @@ Any message that is malformed, fails schema validation, or keeps failing after i
 
 ## Quick start
 
+> 📘 Full step-by-step guide (Docker, local dev with hot reload, troubleshooting): **[docs/RUNNING.md](docs/RUNNING.md)**
+
 **Prerequisites:** Docker Desktop (or Docker Engine + Compose v2). A free [Gemini API key](https://aistudio.google.com/apikey) is optional: without one, the app runs in offline demo mode with the mock LLM.
 
 ```bash
