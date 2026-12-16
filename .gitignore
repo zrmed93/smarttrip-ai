@@ -1,0 +1,22 @@
+# Secrets
+.env
+*.env.local
+
+# Node & Angular
+node_modules/
+dist/
+.angular/
+.npm/
+
+# Java & Maven
+target/
+*.jar
+*.war
+.mvn/
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
