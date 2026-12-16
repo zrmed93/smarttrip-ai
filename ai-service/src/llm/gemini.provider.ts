@@ -1,0 +1,85 @@
+import { Logger } from '@nestjs/common';
+import { createGoogleGenerativeAI, type GoogleGenerativeAIProvider } from '@ai-sdk/google';
+import { embedMany, generateObject, generateText, stepCountIs, streamText, type UIMessageChunk } from 'ai';
+import type { AppConfig } from '../config/app-config.js';
+import type {
+  ChatStreamRequest,
+  EmbeddingPurpose,
+  LLMProviderStrategy,
+  StructuredRequest,
+  TextRequest,
+} from './llm-provider.strategy.js';
+
+/** Default strategy: Google Gemini through the Vercel AI SDK. */
+export class GeminiProvider implements LLMProviderStrategy {
+  private readonly logger = new Logger(GeminiProvider.name);
+  private readonly google: GoogleGenerativeAIProvider;
+  readonly name: string;
+
+  constructor(private readonly config: AppConfig['llm']) {
+    if (!config.apiKey) throw new Error('GeminiProvider requires GOOGLE_GENERATIVE_AI_API_KEY');
+    this.google = createGoogleGenerativeAI({ apiKey: config.apiKey });
+    this.name = `gemini:${config.chatModel}`;
+  }
+
+  private get chatModel() {
+    return this.google(this.config.chatModel);
+  }
+
+  streamChat({ instructions, messages, tools, maxSteps }: ChatStreamRequest): ReadableStream<UIMessageChunk> {
+    const result = streamText({
+      model: this.chatModel,
+      instructions,
+      messages,
+      tools,
+      stopWhen: stepCountIs(maxSteps),
+      onError: ({ error }) => this.logger.error(`streamText failed: ${describe(error)}`),
+    });
+    return result.toUIMessageStream({
+      onError: (error) => `The AI assistant is temporarily unavailable (${describe(error)}).`,
+    });
+  }
+
+  async generateStructured<T>({ instructions, prompt, schema, schemaName, schemaDescription }: StructuredRequest<T>): Promise<T> {
+    const { object } = await generateObject({
+      model: this.chatModel,
+      instructions,
+      prompt,
+      schema,
+      schemaName,
+      schemaDescription,
+    });
+    return object as T;
+  }
+
+  async generateText({ instructions, prompt }: TextRequest): Promise<string> {
+    const { text } = await generateText({ model: this.chatModel, instructions, prompt });
+    return text.trim();
+  }
+
+  async embed(values: string[], purpose: EmbeddingPurpose): Promise<number[][]> {
+    if (values.length === 0) return [];
+    const { embeddings } = await embedMany({
+      model: this.google.embedding(this.config.embeddingModel),
+      values,
+      maxParallelCalls: 2,
+      providerOptions: {
+        google: {
+          outputDimensionality: this.config.embeddingDimensions,
+          taskType: purpose === 'document' ? 'RETRIEVAL_DOCUMENT' : 'RETRIEVAL_QUERY',
+        },
+      },
+    });
+    // Truncated Matryoshka embeddings are not unit-length: re-normalise for cosine search.
+    return embeddings.map(normalize);
+  }
+}
+
+export function normalize(vector: number[]): number[] {
+  const norm = Math.hypot(...vector);
+  return norm === 0 ? vector : vector.map((v) => v / norm);
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

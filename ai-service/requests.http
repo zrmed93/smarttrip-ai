@@ -1,0 +1,50 @@
+### SmartTrip AI - ai-service (VS Code REST Client / IntelliJ HTTP Client)
+@ai = http://localhost:3000/api/ai
+
+### Health (LLM strategy, DB, RabbitMQ consumer)
+GET {{ai}}/health
+
+### Upload a travel-policy PDF (multipart field "file")
+POST {{ai}}/documents/upload
+Content-Type: multipart/form-data; boundary=SmartTrip
+
+--SmartTrip
+Content-Disposition: form-data; name="file"; filename="travel-policy.pdf"
+Content-Type: application/pdf
+
+< ./travel-policy.pdf
+--SmartTrip--
+
+### Uploaded documents
+GET {{ai}}/documents
+
+### Streaming chat (simple messages) - SSE UI message stream
+POST {{ai}}/chat
+Content-Type: application/json
+
+{
+  "messages": [
+    { "role": "user", "content": "I need 3 nights in Hammamet. What fits my wallet and our travel policy?" }
+  ]
+}
+
+### Streaming chat (Vercel AI SDK UI messages, as sent by @ai-sdk/angular)
+POST {{ai}}/chat
+Content-Type: application/json
+
+{
+  "messages": [
+    { "id": "m1", "role": "user", "parts": [{ "type": "text", "text": "What is my wallet balance?" }] }
+  ]
+}
+
+### Official itinerary (generateObject + strict Zod contract)
+POST {{ai}}/itinerary
+Content-Type: application/json
+
+{
+  "destination": "Sousse",
+  "nights": 3,
+  "budgetTND": 900,
+  "preferences": "History and seafood, relaxed pace"
+}

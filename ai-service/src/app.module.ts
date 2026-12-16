@@ -1,0 +1,25 @@
+import { Module } from '@nestjs/common';
+import { AiModule } from './ai/ai.module.js';
+import { ConfigModule } from './config/config.module.js';
+import { DatabaseModule } from './database/database.module.js';
+import { DocumentsModule } from './documents/documents.module.js';
+import { HealthController } from './health.controller.js';
+import { LlmModule } from './llm/llm.module.js';
+import { RabbitMqModule } from './rabbitmq/rabbitmq.module.js';
+import { VectorStoreModule } from './vector-store/vector-store.module.js';
+
+@Module({
+  imports: [
+    // Global infrastructure
+    ConfigModule,
+    DatabaseModule, // PostgreSQL: bookings (briefing worker), and document_chunks when VECTOR_STORE=pgvector
+    VectorStoreModule, // VectorStore strategy: pgvector (default) | qdrant
+    LlmModule,
+    // Feature modules
+    DocumentsModule,
+    AiModule,
+    RabbitMqModule,
+  ],
+  controllers: [HealthController],
+})
+export class AppModule {}

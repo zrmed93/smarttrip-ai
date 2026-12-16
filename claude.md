@@ -5,20 +5,22 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 
 • Monorepo Layout:
 	•  /frontend: Angular 22 (latest @angular/cli@latest, Standalone components, Signals, Zoneless, Tailwind CSS)
-	• /ai-service: Node.js 20+, TypeScript, Express, Vercel AI SDK (ai), @ai-sdk/google (Gemini free tier), zod, pdf-parse, pg, amqplib
+	• /ai-service: Node.js 22+, TypeScript, NestJS (@nestjs/core, @nestjs/common, @nestjs/platform-express; modular AiModule / DocumentsModule / RabbitMqModule, global prefix api/ai), Vercel AI SDK (ai), @ai-sdk/google (Gemini free tier), zod, pdf-parse, pg, amqplib, @qdrant/js-client-rest
 	• /booking-service: Java 17+, Spring Boot 3.x, Spring Web, Spring Data JPA, Spring AMQP (RabbitMQ), PostgreSQL Driver, Maven
-	• /db: PostgreSQL 16 with pgvector extension (init.sql)
+	• /db: PostgreSQL 16 (init.sql) for transactional data only (hotels, wallets, bookings)
+	• Vector store (swappable, VECTOR_STORE=pgvector|qdrant): RAG embeddings of travel-policy chunks are owned by ai-service. Default pgvector = table document_chunks in PostgreSQL; optional qdrant = collection policy_chunks in Qdrant (polyglot persistence) via @qdrant/js-client-rest
 	• /gateway: Nginx reverse proxy (API Gateway pattern) routing /api/ai/* -> ai-service and /api/core/* -> booking-service
 • Infrastructure (docker-compose.yml):
-	• postgres (pgvector/pgvector:pg16), rabbitmq (rabbitmq:3-management-alpine on 5672 & 15672), booking-service, ai-service, frontend, gateway.
+	• postgres (pgvector/pgvector:pg16), rabbitmq (rabbitmq:3-management-alpine on 5672 & 15672), qdrant (qdrant/qdrant on 6333 & 6334, optional compose profile "qdrant"), booking-service, ai-service, frontend, gateway.
 • Constraints:
 	• Do NOT add Redis, Kafka, or Python.
 	• Do NOT build authentication/login flows; use a pre-seeded demo user (userId = 1, Ahmed Ben Ali, balance 1500.00 TND).
-	• Use Google Gemini API (gemini-2.5-flash for chat/tools/JSON, text-embedding-004 for 768-dim vectors).
+	• Use Google Gemini API (gemini-2.5-flash for chat/tools/JSON, gemini-embedding-001 with outputDimensionality 768 for vectors; text-embedding-004 is retired).
 
 2. Software Design Patterns to Implement Explicitly
 
-• Strategy Pattern (ai-service): Create an LLMProviderStrategy interface with GeminiProvider (default) and FallbackMockProvider so LLM backends are swappable without modifying business logic.
+• Strategy Pattern (ai-service): Create an LLMProviderStrategy interface with GeminiProvider (default) and FallbackMockProvider, injected via NestJS DI (injection token), so LLM backends are swappable without modifying business logic.
+• Strategy Pattern (ai-service vector store): a VectorStore interface (VECTOR_STORE token) with PgVectorStore (default) and QdrantVectorStore, selected by VECTOR_STORE=pgvector|qdrant in VectorStoreModule. DocumentsService depends only on the interface. pgvector: atomic per-document replace in one SQL transaction; Qdrant: deterministic point ids (overwrite in place, then delete surplus chunks).
 • Repository & DTO Pattern (booking-service): Strictly separate JPA Entities (Hotel, UserWallet, Booking) from public REST Request/Response DTOs.
 • Event-Driven Choreography & Idempotency (booking-service -> RabbitMQ -> ai-service):
 	• When a booking is confirmed (POST /api/core/bookings), Spring Boot deducts the wallet balance inside a @Transactional block and publishes a BookingConfirmedEvent (with unique eventId) to RabbitMQ exchange smarttrip.events (routingKey = booking.confirmed).
@@ -27,8 +29,9 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 
 3. Database Schema (/db/init.sql)
 
-• CREATE EXTENSION IF NOT EXISTS vector;
-• document_chunks (id SERIAL PRIMARY KEY, filename TEXT, content TEXT, embedding vector(768))
+• init.sql contains only booking-service's schema. ai-service creates its vector store at startup:
+	• VECTOR_STORE=pgvector (default): CREATE EXTENSION IF NOT EXISTS vector; document_chunks (id SERIAL PRIMARY KEY, filename TEXT, content TEXT, embedding vector(768)) with an HNSW cosine index.
+	• VECTOR_STORE=qdrant: collection policy_chunks, one 768-dim Cosine vector per chunk, payload { filename, chunkIndex, content }, payload indexes on filename and chunkIndex.
 • hotels (id SERIAL PRIMARY KEY, name TEXT, city TEXT, stars INT, price_per_night DECIMAL(10,2), free_cancellation BOOLEAN)
 • user_wallets (user_id INT PRIMARY KEY, full_name TEXT, balance DECIMAL(10,2))
 • bookings (id SERIAL PRIMARY KEY, booking_ref UUID UNIQUE, user_id INT, hotel_id INT, nights INT, total_cost DECIMAL(10,2), status TEXT, ai_briefing TEXT, created_at TIMESTAMP DEFAULT NOW())
@@ -42,7 +45,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• POST /api/core/bookings -> validates balance, deducts funds, saves booking, publishes booking.confirmed to RabbitMQ.
 	• GET /api/core/bookings/{userId} -> returns bookings including async ai_briefing.
 • ai-service (Port 3000):
-	• POST /api/ai/documents/upload -> parses PDF, chunks text (500 chars, 50 overlap), embeds via Gemini, stores in document_chunks.
+	• POST /api/ai/documents/upload -> parses PDF, chunks text (500 chars, 50 overlap), embeds via Gemini, stores the chunks in the configured VectorStore (pgvector document_chunks or Qdrant policy_chunks); re-uploading a file replaces its chunks.
 	• POST /api/ai/chat -> Vercel AI SDK streamText with 3 tools: searchTravelPolicy(query), searchHotels(city, maxPrice), and getWalletBalance(userId).
 	• POST /api/ai/itinerary -> Vercel AI SDK generateObject + Zod returning { destination, hotelId, hotelName, nights, totalCostTND, withinBudget, policyViolationReason, days: [{ day, title, activities, estimatedCost }] }.
 • frontend (Port 4200):

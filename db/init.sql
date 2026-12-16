@@ -1,24 +1,12 @@
 -- =============================================================================
--- SmartTrip AI - PostgreSQL 16 + pgvector bootstrap
+-- SmartTrip AI - PostgreSQL 16 bootstrap (booking-service transactional schema)
 -- Executed once by the postgres image on first start (empty data volume).
+--
+-- RAG embeddings for travel-policy PDFs are owned by ai-service, which creates
+-- its own store at startup depending on VECTOR_STORE:
+--   pgvector (default) -> extension "vector" + table document_chunks, here in PostgreSQL
+--   qdrant             -> collection "policy_chunks" in the Qdrant container
 -- =============================================================================
-
-CREATE EXTENSION IF NOT EXISTS vector;
-
--- -----------------------------------------------------------------------------
--- RAG store: chunks of uploaded travel-policy PDFs + Gemini text-embedding-004
--- (768-dim) vectors.
--- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS document_chunks (
-    id        SERIAL PRIMARY KEY,
-    filename  TEXT        NOT NULL,
-    content   TEXT        NOT NULL,
-    embedding vector(768) NOT NULL
-);
-
--- Approximate nearest-neighbour index for cosine-distance (<=>) similarity search.
-CREATE INDEX IF NOT EXISTS idx_document_chunks_embedding
-    ON document_chunks USING hnsw (embedding vector_cosine_ops);
 
 -- -----------------------------------------------------------------------------
 -- Hotel catalogue

@@ -45,6 +45,29 @@ services:
     networks:
       - smarttrip
 
+  # Optional vector database, started only with the "qdrant" profile:
+  #   VECTOR_STORE=qdrant docker compose --profile qdrant up -d
+  # The default VECTOR_STORE=pgvector keeps RAG vectors in PostgreSQL instead.
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    container_name: smarttrip-qdrant
+    profiles: ["qdrant"]
+    restart: unless-stopped
+    ports:
+      - "6333:6333" # REST API + web dashboard (http://localhost:6333/dashboard)
+      - "6334:6334" # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # The image ships without curl/wget: probe /readyz over bash's /dev/tcp.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - smarttrip
+
   booking-service:
     build: ./booking-service
     container_name: smarttrip-booking-service
@@ -69,11 +92,53 @@ services:
     networks:
       - smarttrip
 
-  # ai-service, frontend and gateway are added in later milestones.
+  ai-service:
+    build: ./ai-service
+    container_name: smarttrip-ai-service
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      # Empty key => FallbackMockProvider (offline demo mode).
+      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-2.5-flash}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-smarttrip}
+      POSTGRES_USER: ${POSTGRES_USER:-smarttrip}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smarttrip}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-smarttrip}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-smarttrip}
+      # Vector store strategy: pgvector (default, PostgreSQL) | qdrant (needs --profile qdrant)
+      VECTOR_STORE: ${VECTOR_STORE:-pgvector}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-policy_chunks}
+      BOOKING_SERVICE_URL: http://booking-service:8080
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:4200}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+        required: false # only waited for when the qdrant profile is active
+      booking-service:
+        condition: service_started
+    networks:
+      - smarttrip
+
+  # frontend and gateway are added in later milestones.
 
 volumes:
   postgres_data:
   rabbitmq_data:
+  qdrant_data:
 
 networks:
   smarttrip:
