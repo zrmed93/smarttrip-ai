@@ -1,0 +1,53 @@
+---
+name: add-domain-event
+description: Add a new RabbitMQ integration event end to end in SmartTrip (booking-service producer -> smarttrip.events -> ai-service consumer, with DLQ, idempotency and tests). Use when the user asks to publish, emit, consume or add an event such as booking.cancelled, wallet.debited or a new routing key.
+---
+
+# Add a domain event end to end
+
+Follow section 6 ("Microservices Conventions") of CLAUDE.md. The existing `booking.confirmed` flow is the reference implementation: copy its shape, don't invent a new one.
+
+Reference files:
+- booking-service: `event/BookingConfirmedEvent.java`, `messaging/BookingEventPublisher.java`, `config/RabbitMqConfig.java`, `config/MessagingProperties.java`, `src/main/resources/application.yml` (`smarttrip.messaging.*`)
+- ai-service: `src/rabbitmq/booking-confirmed.consumer.ts`, `src/rabbitmq/briefing.service.ts` (zod schema + idempotent handler), `src/rabbitmq/rabbitmq.module.ts`, `src/config/app-config.ts`
+
+## 0. Agree on the contract first
+
+Before writing code, state:
+- Routing key `<aggregate>.<pastTenseVerb>`, event class `<Aggregate><PastTenseVerb>Event`, queue `smarttrip.<aggregate>.<verb>`, DLQ routing key `<routingKey>.dead`
+- Payload fields: `eventId` (UUID) always first, then the minimum the consumer needs (prefer IDs/refs over copying whole entities)
+- What the consumer does, and its **idempotency guard** (a state check such as `WHERE x IS NULL`, or eventId de-duplication)
+- Which failures are permanent (go straight to the DLQ) and which are transient (retry with backoff, then DLQ)
+
+If any of these are unclear, ask the user.
+
+## 1. booking-service (producer)
+
+1. Add a `record` in `event/` with `UUID eventId` plus the payload fields. Javadoc: exchange, routing key, idempotency key.
+2. Add the queue and routing-key names to `MessagingProperties` and to `application.yml` under `smarttrip.messaging`.
+3. In `RabbitMqConfig`, declare the durable queue with `deadLetterExchange(smarttrip.dlx)` and `deadLetterRoutingKey(<key>.dead)`, bind it to `smarttrip.events`, and bind the DLQ to `smarttrip.dlx` with `<key>.dead`. Update the topology comment.
+4. Publish from the `@Transactional` service method with `ApplicationEventPublisher.publishEvent(...)`. The actual AMQP send happens in a `@TransactionalEventListener(phase = AFTER_COMMIT)` method in `messaging/`, which sets messageId = eventId, PERSISTENT, header `eventType`, removes `__TypeId__`, and uses `CorrelationData(eventId)`.
+5. Never publish to RabbitMQ directly inside the transaction.
+
+## 2. ai-service (consumer)
+
+1. Add a zod schema mirroring the Java record exactly: `eventId: z.uuid()`, with optional fields as `.nullish()`. Export the inferred type.
+2. Add queue and routing-key config in `app-config.ts` (env var with a default matching application.yml).
+3. Add a handler service with an idempotent `process(event)` that returns an outcome string (e.g. `'updated' | 'already-processed'`). Throw a dedicated error class for permanent failures. Wrap transient calls (LLM, HTTP) in `withRetry` / `fetchWithRetry`.
+4. Add a consumer, either a new class modelled on `BookingConfirmedConsumer` or a generalised version of it. Assert **the same queue arguments** as booking-service, use prefetch, `noAck: false`, ack on success or duplicate, and `nack(msg, false, false)` on malformed JSON, schema failure or processing failure. Never requeue=true.
+5. Register the handler and consumer in `RabbitMqModule`. Expose connection status in health if it's a new connection.
+6. Log `eventId` plus the business ref on every outcome line.
+
+## 3. Tests (required)
+
+- booking-service unit test: the service publishes exactly one event with the correct fields, and none on rollback or validation failure.
+- booking-service IT (Testcontainers): the message arrives on the queue with messageId = eventId.
+- ai-service: happy path; duplicate delivery returns the "already" outcome with no second side effect; an invalid payload is nacked without requeue.
+
+## 4. Verify and document
+
+1. `cd booking-service && ./mvnw clean package` (Windows: `mvnw.cmd`)
+2. `cd ai-service && npm run build` (and `npm test` if present)
+3. Update the README: RabbitMQ event-flow diagram and the event table (routing key, queue, producer, consumer, payload).
+4. Add any new env vars to `docker-compose.yml` and `.env.example`.
+5. Optional manual check: `docker compose up`, trigger the producer endpoint, and watch the queue and DLQ at http://localhost:15672.

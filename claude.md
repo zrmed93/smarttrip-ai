@@ -56,3 +56,37 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 
 • Build and verify each service (mvn clean package, npm run build) before moving to the next milestone.
 • Generate a comprehensive README.md with an ASCII System Architecture diagram, Design Patterns breakdown, RabbitMQ event flow, and docker compose up instructions.
+
+6. Microservices Conventions (apply to every change)
+
+• Service boundaries & data ownership:
+	• booking-service owns hotels, user_wallets, bookings; ai-service owns the vector store (document_chunks / policy_chunks).
+	• No cross-service DB writes. Single documented exception: ai-service writes bookings.ai_briefing (guarded by WHERE ai_briefing IS NULL). Do not add new exceptions; publish an event or call a REST endpoint instead.
+	• Services communicate only via REST through the gateway (/api/core/*, /api/ai/*) or via RabbitMQ events. ai-service reads booking data over REST tools, never by joining booking tables for business logic.
+• Messaging contracts (RabbitMQ):
+	• All integration events go to topic exchange smarttrip.events. Routing key = <aggregate>.<pastTenseVerb> (booking.confirmed, booking.cancelled). Event class = <Aggregate><PastTenseVerb>Event.
+	• Every event carries a unique eventId (UUID), also set as the AMQP message-id; AMQP header eventType = <Aggregate><PastTenseVerb>; delivery mode PERSISTENT; strip __TypeId__ (consumer is Node.js).
+	• One durable queue per consumer per event: smarttrip.<aggregate>.<verb>, with x-dead-letter-exchange = smarttrip.dlx and x-dead-letter-routing-key = <routingKey>.dead, bound to smarttrip.dlq.
+	• Producer and consumer must declare queues with identical arguments (otherwise PRECONDITION_FAILED). Names live in config (application.yml smarttrip.messaging.*, ai-service app-config.ts), never hard-coded in logic.
+	• Contracts evolve additively only: new fields optional/nullable on the consumer (zod .nullish()). A breaking change needs a new event type or routing key, not an in-place edit.
+	• The Java record and the zod schema are the two halves of one contract: change both in the same commit.
+• Reliability:
+	• Publish only after commit (@TransactionalEventListener(phase = AFTER_COMMIT)), with publisher confirms and mandatory=true. Known gap: an event can be lost if the broker is down at publish time; a Transactional Outbox is the accepted upgrade path if this must be guaranteed.
+	• Consumers are idempotent: state-based guards (e.g. UPDATE ... WHERE ai_briefing IS NULL) or eventId de-duplication. Redelivery must never double-apply a side effect.
+	• Manual ack after successful processing; malformed / schema-invalid / permanently failing messages -> nack(requeue=false) -> DLQ. Never requeue=true (poison-message loops).
+	• Transient failures retry in-process with exponential backoff (withRetry / fetchWithRetry, 3 attempts) before dead-lettering.
+	• Every outbound HTTP/LLM call has a timeout. LLM failures degrade to FallbackMockProvider rather than breaking user flows.
+	• Consumers connect in the background with backoff and auto-reconnect; the HTTP API must start even if RabbitMQ is down.
+• API design:
+	• DTOs at every boundary (no JPA entities in controllers). Validate input (Bean Validation in Java, zod in ai-service).
+	• Errors use RFC 7807 ProblemDetail in booking-service and a consistent { statusCode, message } shape in ai-service. Never leak stack traces.
+	• Money is DECIMAL / BigDecimal (never float/double), always in TND.
+• Observability:
+	• Log eventId and bookingRef on every publish/consume line. Propagate X-Request-Id from the gateway through services and into AMQP headers when present.
+	• Every service exposes a health endpoint used by docker-compose healthchecks; health reports dependency status (DB, RabbitMQ).
+• Configuration:
+	• 12-factor: all config via environment variables with sane local defaults. No secrets in the repo; keep .env.example in sync when adding a variable.
+• Testing:
+	• booking-service: unit tests for services, Testcontainers ITs for the full flow (DB + RabbitMQ). ai-service: unit tests for consumers/handlers with mocked LLM and pool.
+	• A new event is not done until a test covers: happy path, duplicate delivery (idempotent), and invalid payload (dead-lettered).
+• Procedures: use the add-domain-event skill (.claude/skills/add-domain-event) when adding a new event type end to end.
