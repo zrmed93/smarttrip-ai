@@ -19,6 +19,13 @@ const envSchema = z.object({
   // 768 dims (Matryoshka) matches the Qdrant collection's vector size.
   GEMINI_EMBEDDING_MODEL: z.string().default('gemini-embedding-001'),
   EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().default(768),
+  // Gemini 3.x reasons before answering; the model default (high) adds seconds per call.
+  // "default" sends no thinking config (use it for models without thinking levels).
+  GEMINI_THINKING_LEVEL: z.enum(['default', 'minimal', 'low', 'medium', 'high']).default('low'),
+  // Per LLM call (per step for streamed chat). On timeout chat shows an error, itinerary degrades to its fallback.
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+  // AI SDK retries on 429/5xx with backoff; each retry is a silent wait on the free tier.
+  LLM_MAX_RETRIES: z.coerce.number().int().min(0).default(1),
 
   // PostgreSQL, database-per-service: ai-service owns ai_db (vector chunks, processed_events)
   // and has no credentials for booking_db. Defaults target the docker-compose Postgres on host port 5433.
@@ -67,6 +74,9 @@ export type AppConfig = {
     chatModel: string;
     embeddingModel: string;
     embeddingDimensions: number;
+    thinkingLevel: 'default' | 'minimal' | 'low' | 'medium' | 'high';
+    timeoutMs: number;
+    maxRetries: number;
   };
   db: { host: string; port: number; database: string; user: string; password: string };
   vectorStore: {
@@ -122,6 +132,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       chatModel: e.GEMINI_CHAT_MODEL,
       embeddingModel: e.GEMINI_EMBEDDING_MODEL,
       embeddingDimensions: e.EMBEDDING_DIMENSIONS,
+      thinkingLevel: e.GEMINI_THINKING_LEVEL,
+      timeoutMs: e.LLM_TIMEOUT_MS,
+      maxRetries: e.LLM_MAX_RETRIES,
     },
     db: {
       host: e.DB_HOST,

@@ -26,6 +26,17 @@ export class GeminiProvider implements LLMProviderStrategy {
     return this.google(this.config.chatModel);
   }
 
+  /** Latency controls shared by every generation call: thinking depth and retry count. */
+  private get generationOptions() {
+    const { thinkingLevel, maxRetries } = this.config;
+    return {
+      maxRetries,
+      ...(thinkingLevel === 'default'
+        ? {}
+        : { providerOptions: { google: { thinkingConfig: { thinkingLevel } } } }),
+    };
+  }
+
   streamChat({ instructions, messages, tools, maxSteps }: ChatStreamRequest): ReadableStream<UIMessageChunk> {
     const result = streamText({
       model: this.chatModel,
@@ -33,6 +44,9 @@ export class GeminiProvider implements LLMProviderStrategy {
       messages,
       tools,
       stopWhen: stepCountIs(maxSteps),
+      ...this.generationOptions,
+      // Each model round trip gets the LLM budget; a hung step ends the turn instead of the spinner running forever.
+      timeout: { stepMs: this.config.timeoutMs, totalMs: this.config.timeoutMs * maxSteps },
       onError: ({ error }) => this.logger.error(`streamText failed: ${describe(error)}`),
     });
     return result.toUIMessageStream({
@@ -56,6 +70,8 @@ export class GeminiProvider implements LLMProviderStrategy {
         schema,
         schemaName,
         schemaDescription,
+        ...this.generationOptions,
+        timeout: this.config.timeoutMs,
       });
       return object as T;
     } catch (error) {
@@ -66,7 +82,13 @@ export class GeminiProvider implements LLMProviderStrategy {
   }
 
   async generateText({ instructions, prompt }: TextRequest): Promise<string> {
-    const { text } = await generateText({ model: this.chatModel, instructions, prompt });
+    const { text } = await generateText({
+      model: this.chatModel,
+      instructions,
+      prompt,
+      ...this.generationOptions,
+      timeout: this.config.timeoutMs,
+    });
     return text.trim();
   }
 
@@ -76,6 +98,9 @@ export class GeminiProvider implements LLMProviderStrategy {
       model: this.google.embedding(this.config.embeddingModel),
       values,
       maxParallelCalls: 2,
+      maxRetries: this.config.maxRetries,
+      // A chat query is one short text; a policy upload may span several batched requests.
+      abortSignal: AbortSignal.timeout(purpose === 'query' ? this.config.timeoutMs : this.config.timeoutMs * 4),
       providerOptions: {
         google: {
           outputDimensionality: this.config.embeddingDimensions,

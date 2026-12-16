@@ -214,6 +214,8 @@ All configuration comes from environment variables (12-factor), with working def
 | `GEMINI_API_KEY` | *(empty → mock LLM)* | Google Gemini key for chat, tools, JSON and embeddings |
 | `LLM_PROVIDER` | `gemini` | `gemini` \| `mock` |
 | `GEMINI_CHAT_MODEL` / `GEMINI_EMBEDDING_MODEL` | `gemini-3.5-flash` / `gemini-embedding-001` | Models (embeddings truncated to 768 dims) |
+| `GEMINI_THINKING_LEVEL` | `low` | Gemini 3.x reasoning depth (`default` \| `minimal` \| `low` \| `medium` \| `high`); higher is slower |
+| `LLM_TIMEOUT_MS` / `LLM_MAX_RETRIES` | `30000` / `1` | Per LLM call (per chat step) timeout; AI SDK retries on 429/5xx |
 | `VECTOR_STORE` | `pgvector` | `pgvector` (ai_db) \| `qdrant` |
 | `BOOKING_DB_USER` / `BOOKING_DB_PASSWORD` | `booking_user` / `booking_pass` | booking-service credentials (booking_db only) |
 | `AI_DB_USER` / `AI_DB_PASSWORD` | `ai_user` / `ai_pass` | ai-service credentials (ai_db only) |

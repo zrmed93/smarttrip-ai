@@ -24,4 +24,15 @@ describe('loadConfig', () => {
     assert.equal(loadConfig({ GOOGLE_GENERATIVE_AI_API_KEY: 'b' }).llm.apiKey, 'b');
     assert.equal(loadConfig({ GEMINI_API_KEY: '  ' }).llm.apiKey, undefined);
   });
+
+  it('defaults to low thinking, a 30 s LLM timeout and one retry', () => {
+    const { thinkingLevel, timeoutMs, maxRetries } = loadConfig({}).llm;
+    assert.deepEqual({ thinkingLevel, timeoutMs, maxRetries }, { thinkingLevel: 'low', timeoutMs: 30000, maxRetries: 1 });
+  });
+
+  it('reads the LLM latency settings and rejects an unknown thinking level', () => {
+    const llm = loadConfig({ GEMINI_THINKING_LEVEL: 'default', LLM_TIMEOUT_MS: '5000', LLM_MAX_RETRIES: '0' }).llm;
+    assert.deepEqual([llm.thinkingLevel, llm.timeoutMs, llm.maxRetries], ['default', 5000, 0]);
+    assert.throws(() => loadConfig({ GEMINI_THINKING_LEVEL: 'turbo' }), /GEMINI_THINKING_LEVEL/);
+  });
 });
