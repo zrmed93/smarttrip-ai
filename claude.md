@@ -15,7 +15,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Constraints:
 	• Do NOT add Redis, Kafka, or Python.
 	• Do NOT build authentication/login flows; use a pre-seeded demo user (userId = 1, Ahmed Ben Ali, balance 1500.00 TND).
-	• Use Google Gemini API (gemini-2.5-flash for chat/tools/JSON, gemini-embedding-001 with outputDimensionality 768 for vectors; text-embedding-004 is retired).
+	• Use Google Gemini API (gemini-3.5-flash for chat/tools/JSON, gemini-embedding-001 with outputDimensionality 768 for vectors; gemini-2.5-flash is closed to new API keys and text-embedding-004 is retired).
 
 2. Software Design Patterns to Implement Explicitly
 

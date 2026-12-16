@@ -101,7 +101,7 @@ services:
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       # Empty key => FallbackMockProvider (offline demo mode).
       GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
-      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-2.5-flash}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.5-flash}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
       DB_HOST: postgres
       DB_PORT: 5432

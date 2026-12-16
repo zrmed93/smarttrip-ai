@@ -38,7 +38,7 @@ export interface TextRequest {
 }
 
 export interface LLMProviderStrategy {
-  /** Human-readable id, e.g. "gemini:gemini-2.5-flash" or "mock". */
+  /** Human-readable id, e.g. "gemini:gemini-3.5-flash" or "mock". */
   readonly name: string;
 
   /** Streams an assistant turn (with tool calling) as Vercel AI SDK UI message chunks. */

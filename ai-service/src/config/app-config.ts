@@ -12,7 +12,7 @@ const envSchema = z.object({
   // but no API key is set, the service falls back to the mock provider with a warning.
   LLM_PROVIDER: z.enum(['gemini', 'mock']).default('gemini'),
   GOOGLE_GENERATIVE_AI_API_KEY: z.string().optional(),
-  GEMINI_CHAT_MODEL: z.string().default('gemini-2.5-flash'),
+  GEMINI_CHAT_MODEL: z.string().default('gemini-3.5-flash'),
   // text-embedding-004 was retired by Google; gemini-embedding-001 truncated to
   // 768 dims (Matryoshka) matches the Qdrant collection's vector size.
   GEMINI_EMBEDDING_MODEL: z.string().default('gemini-embedding-001'),
