@@ -40,16 +40,29 @@ export class GeminiProvider implements LLMProviderStrategy {
     });
   }
 
-  async generateStructured<T>({ instructions, prompt, schema, schemaName, schemaDescription }: StructuredRequest<T>): Promise<T> {
-    const { object } = await generateObject({
-      model: this.chatModel,
-      instructions,
-      prompt,
-      schema,
-      schemaName,
-      schemaDescription,
-    });
-    return object as T;
+  async generateStructured<T>({
+    instructions,
+    prompt,
+    schema,
+    schemaName,
+    schemaDescription,
+    fallback,
+  }: StructuredRequest<T>): Promise<T> {
+    try {
+      const { object } = await generateObject({
+        model: this.chatModel,
+        instructions,
+        prompt,
+        schema,
+        schemaName,
+        schemaDescription,
+      });
+      return object as T;
+    } catch (error) {
+      // Degrade instead of breaking the user flow: the fallback is computed by business logic from real data.
+      this.logger.warn(`generateObject(${schemaName}) failed, using deterministic fallback: ${describe(error)}`);
+      return schema.parse(fallback());
+    }
   }
 
   async generateText({ instructions, prompt }: TextRequest): Promise<string> {

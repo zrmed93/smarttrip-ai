@@ -10,28 +10,50 @@ export const itineraryRequestSchema = z.object({
 });
 export type ItineraryRequest = z.infer<typeof itineraryRequestSchema>;
 
-const daySchema = z.object({
-  day: z.number().int().min(1).describe('1-based day number'),
-  title: z.string().min(1).describe('Short theme of the day'),
-  activities: z.array(z.string().min(1)).min(1).max(8).describe('Concrete activities in chronological order'),
-  estimatedCost: z.number().min(0).describe('Estimated activity/meal/transport spend for the day in TND (excluding hotel)'),
-});
-
 /**
  * Shape the LLM must produce (sent to Gemini as a JSON schema by generateObject).
- * Kept free of cross-field refinements, which JSON schema cannot express.
+ * Deliberately free of bounds: Gemini 3.x rejects schemas with many numeric/array limits
+ * ("too many states for serving"), and zod's .int() alone emits +/-2^53 bounds.
+ * enforceRules() normalises the draft and itineraryResponseSchema() validates the strict contract.
  */
+const generationDaySchema = z.object({
+  day: z.number().describe('1-based day number'),
+  title: z.string().describe('Short theme of the day'),
+  activities: z.array(z.string()).describe('3 to 6 concrete activities in chronological order'),
+  estimatedCost: z.number().describe('Estimated activity/meal/transport spend for the day in TND (excluding hotel)'),
+});
+
 export const itineraryGenerationSchema = z.object({
-  destination: z.string().min(1),
-  hotelId: z.number().int().positive().describe('id of the chosen hotel, taken from the provided list'),
-  hotelName: z.string().min(1),
-  nights: z.number().int().min(1),
-  totalCostTND: z.number().min(0).describe('Hotel cost: price_per_night x nights'),
+  destination: z.string(),
+  hotelId: z.number().describe('id of the chosen hotel, taken from the provided list'),
+  hotelName: z.string(),
+  nights: z.number(),
+  totalCostTND: z.number().describe('Hotel cost: price_per_night x nights'),
   withinBudget: z.boolean(),
   policyViolationReason: z
     .string()
     .nullable()
     .describe('null when the trip complies with the travel policy and budget, otherwise the reason'),
+  days: z.array(generationDaySchema),
+});
+export type ItineraryDraft = z.infer<typeof itineraryGenerationSchema>;
+
+/** Strict contract returned to the frontend (mirrored in frontend/src/app/core/models.ts). */
+const daySchema = z.object({
+  day: z.number().int().min(1),
+  title: z.string().min(1),
+  activities: z.array(z.string().min(1)).min(1).max(8),
+  estimatedCost: z.number().min(0),
+});
+
+const itineraryContractSchema = z.object({
+  destination: z.string().min(1),
+  hotelId: z.number().int().positive(),
+  hotelName: z.string().min(1),
+  nights: z.number().int().min(1),
+  totalCostTND: z.number().min(0),
+  withinBudget: z.boolean(),
+  policyViolationReason: z.string().nullable(),
   days: z.array(daySchema).min(1).max(31),
 });
 
@@ -47,7 +69,7 @@ export interface ItineraryRules {
  * cross-field business rules (cost arithmetic, budget and policy consistency, day numbering).
  */
 export function itineraryResponseSchema(rules: ItineraryRules) {
-  return itineraryGenerationSchema.strict().superRefine((it, ctx) => {
+  return itineraryContractSchema.strict().superRefine((it, ctx) => {
     const expectedCost = round2(rules.pricePerNight * it.nights);
     if (Math.abs(it.totalCostTND - expectedCost) > 0.01) {
       ctx.addIssue({ code: 'custom', path: ['totalCostTND'], message: `must equal pricePerNight x nights (${expectedCost})` });
@@ -69,6 +91,6 @@ export function itineraryResponseSchema(rules: ItineraryRules) {
   });
 }
 
-export type Itinerary = z.infer<typeof itineraryGenerationSchema>;
+export type Itinerary = z.infer<typeof itineraryContractSchema>;
 
 export const round2 = (n: number) => Math.round(n * 100) / 100;

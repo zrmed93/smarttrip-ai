@@ -8,6 +8,7 @@ import {
   itineraryResponseSchema,
   round2,
   type Itinerary,
+  type ItineraryDraft,
   type ItineraryRequest,
   type ItineraryRules,
 } from './itinerary.schema.js';
@@ -91,7 +92,7 @@ export class ItineraryService {
 
 /** Overrides model output with server-side truth so the frontend can safely charge totalCostTND. */
 function enforceRules(
-  draft: Itinerary,
+  draft: ItineraryDraft,
   request: ItineraryRequest,
   hotels: Hotel[],
   fallbackHotel: Hotel,
@@ -109,9 +110,19 @@ function enforceRules(
     policyViolationReason = violationReason(hotel, totalCostTND, rules.effectiveBudget, withinBudget, overCap, rules.policyNightlyCap);
   }
 
+  // The generation schema has no bounds (see itinerary.schema.ts): normalise every day here.
   const days = Array.from({ length: nights }, (_, i) => {
-    const d = draft.days[i] ?? fallbackDay(i + 1, hotel.city, nights);
-    return { ...d, day: i + 1, estimatedCost: round2(Math.max(0, d.estimatedCost)) };
+    const fallback = fallbackDay(i + 1, hotel.city, nights);
+    const d = draft.days[i];
+    if (!d) return fallback;
+    const activities = d.activities.map((a) => a.trim()).filter(Boolean).slice(0, 8);
+    const cost = Number.isFinite(d.estimatedCost) ? Math.max(0, d.estimatedCost) : fallback.estimatedCost;
+    return {
+      day: i + 1,
+      title: d.title.trim() || fallback.title,
+      activities: activities.length > 0 ? activities : fallback.activities,
+      estimatedCost: round2(cost),
+    };
   });
 
   return {
