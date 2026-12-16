@@ -17,7 +17,7 @@ export class GeminiProvider implements LLMProviderStrategy {
   readonly name: string;
 
   constructor(private readonly config: AppConfig['llm']) {
-    if (!config.apiKey) throw new Error('GeminiProvider requires GOOGLE_GENERATIVE_AI_API_KEY');
+    if (!config.apiKey) throw new Error('GeminiProvider requires GEMINI_API_KEY');
     this.google = createGoogleGenerativeAI({ apiKey: config.apiKey });
     this.name = `gemini:${config.chatModel}`;
   }

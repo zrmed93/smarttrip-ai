@@ -1,0 +1,108 @@
+# =============================================================================
+# booking-service (Spring Boot): hotels, wallets, bookings -> booking_db
+# Publishes booking.confirmed, consumes booking.briefed.
+# Probes use Spring Boot Actuator's Kubernetes health groups.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: booking-service
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/name: booking-service
+    app.kubernetes.io/part-of: smarttrip-ai
+spec:
+  selector:
+    app.kubernetes.io/name: booking-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking-service
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/name: booking-service
+    app.kubernetes.io/component: core-api
+    app.kubernetes.io/part-of: smarttrip-ai
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: booking-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: booking-service
+        app.kubernetes.io/component: core-api
+        app.kubernetes.io/part-of: smarttrip-ai
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: booking-service
+          image: smarttrip/booking-service:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DB_HOST
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: DB_HOST } }
+            - name: DB_PORT
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: DB_PORT } }
+            - name: DB_NAME
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: BOOKING_DB_NAME } }
+            - name: DB_USER
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: BOOKING_DB_USER } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: BOOKING_DB_PASSWORD } }
+            - name: RABBITMQ_HOST
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: RABBITMQ_HOST } }
+            - name: RABBITMQ_PORT
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: RABBITMQ_PORT } }
+            - name: RABBITMQ_USER
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_USER } }
+            - name: RABBITMQ_PASSWORD
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_PASSWORD } }
+            - name: CORS_ALLOWED_ORIGINS
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: CORS_ALLOWED_ORIGINS } }
+            - name: JAVA_OPTS
+              value: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+            - name: SERVER_SHUTDOWN
+              value: graceful
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 36 # up to 3 min for JVM start + DB/RabbitMQ connection
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 250m, memory: 384Mi }
+            limits: { memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: booking-service
+  namespace: smarttrip
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: booking-service

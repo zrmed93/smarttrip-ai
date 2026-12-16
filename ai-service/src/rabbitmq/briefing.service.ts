@@ -1,92 +1,86 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import type pg from 'pg';
 import { z } from 'zod';
 import { withRetry } from '../common/retry.js';
-import { PG_POOL } from '../database/database.module.js';
 import { LLM_PROVIDER, type LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
+import { BookingEventsPublisher } from './booking-events.publisher.js';
+import { ProcessedEventsStore } from './processed-events.store.js';
 
-/** Contract of booking-service BookingConfirmedEvent (Jackson JSON). */
+/**
+ * Contract of booking-service BookingConfirmedEvent (Jackson JSON).
+ * The Java record and this schema are the two halves of one contract: change both together.
+ * Fields evolve additively, so everything except the identifiers is optional here.
+ */
 export const bookingConfirmedEventSchema = z.object({
   eventId: z.uuid(),
   bookingRef: z.uuid(),
   hotelName: z.string().nullish(),
   city: z.string().nullish(),
   nights: z.number().int().positive().nullish(),
+  stars: z.number().int().min(1).max(5).nullish(),
+  freeCancellation: z.boolean().nullish(),
+  totalCost: z.number().nonnegative().nullish(),
+  travellerName: z.string().nullish(),
+  /** ISO-8601 local date-time from Jackson, e.g. 2026-12-16T10:15:30.123 */
+  confirmedAt: z.string().nullish(),
 });
 export type BookingConfirmedEvent = z.infer<typeof bookingConfirmedEventSchema>;
 
-export type BriefingOutcome = 'updated' | 'already-briefed';
+export type BriefingOutcome = 'published' | 'already-processed';
 
-/** Permanent failure: retrying or redelivering cannot help, so the message goes to the DLQ. */
-export class BookingNotFoundError extends Error {}
-
-interface BookingRow {
-  id: number;
-  nights: number;
-  total_cost: number;
-  ai_briefing: string | null;
-  created_at: Date | null;
-  hotel_name: string;
-  city: string;
-  stars: number;
-  free_cancellation: boolean;
-  full_name: string | null;
-}
-
+/**
+ * Handles booking.confirmed. Database-per-service: everything needed comes from the event payload,
+ * and the result goes back to booking-service as a booking.briefed event (booking-service is the
+ * only writer of booking_db). Idempotent at two levels:
+ *  1. ai_db.processed_events: a redelivered eventId is skipped without calling the LLM again
+ *  2. booking-service applies booking.briefed with UPDATE ... WHERE ai_briefing IS NULL, so even a
+ *     duplicate publish (crash between publish and markProcessed) cannot overwrite a briefing.
+ */
 @Injectable()
 export class BriefingService {
   private readonly logger = new Logger(BriefingService.name);
 
   constructor(
-    @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(LLM_PROVIDER) private readonly llm: LLMProviderStrategy,
+    private readonly publisher: BookingEventsPublisher,
+    private readonly processedEvents: ProcessedEventsStore,
   ) {}
 
-  /**
-   * Idempotent handler: a booking is briefed at most once, whatever the number of deliveries.
-   *  1. skip when bookings.ai_briefing IS NOT NULL (duplicate / redelivered event)
-   *  2. generate the briefing (3 attempts, exponential backoff)
-   *  3. UPDATE ... WHERE ai_briefing IS NULL, so concurrent duplicates cannot overwrite each other
-   */
-  async process(event: BookingConfirmedEvent): Promise<BriefingOutcome> {
-    const booking = await this.loadBooking(event.bookingRef);
-    if (!booking) throw new BookingNotFoundError(`Booking ${event.bookingRef} not found`);
-    if (booking.ai_briefing !== null) return 'already-briefed';
+  async process(event: BookingConfirmedEvent, requestId?: string): Promise<BriefingOutcome> {
+    if (await this.processedEvents.isProcessed(event.eventId)) return 'already-processed';
 
-    const briefing = await withRetry(() => this.llm.generateText(this.buildPrompt(booking)), {
+    const briefing = await withRetry(() => this.llm.generateText(this.buildPrompt(event)), {
       maxAttempts: 3,
       baseDelayMs: 1000,
       onRetry: (err, attempt, delay) =>
         this.logger.warn(
-          `Briefing generation for ${event.bookingRef} failed (attempt ${attempt}): ${err instanceof Error ? err.message : err}; retrying in ${delay}ms`,
+          `Briefing generation eventId=${event.eventId} bookingRef=${event.bookingRef} failed (attempt ${attempt}): ${err instanceof Error ? err.message : err}; retrying in ${delay}ms`,
         ),
     });
     if (!briefing.trim()) throw new Error('LLM returned an empty briefing');
 
-    const { rowCount } = await this.pool.query(
-      'UPDATE bookings SET ai_briefing = $1 WHERE booking_ref = $2 AND ai_briefing IS NULL',
-      [briefing, event.bookingRef],
+    await withRetry(
+      () =>
+        this.publisher.publishBookingBriefed(
+          { bookingRef: event.bookingRef, briefing: briefing.trim(), sourceEventId: event.eventId },
+          requestId,
+        ),
+      { maxAttempts: 3, baseDelayMs: 500 },
     );
-    return rowCount === 1 ? 'updated' : 'already-briefed';
+    await this.processedEvents.markProcessed(event.eventId, 'BookingConfirmed', event.bookingRef);
+    return 'published';
   }
 
-  private async loadBooking(bookingRef: string): Promise<BookingRow | undefined> {
-    const { rows } = await this.pool.query<BookingRow>(
-      `SELECT b.id, b.nights, b.total_cost, b.ai_briefing, b.created_at,
-              h.name AS hotel_name, h.city, h.stars, h.free_cancellation,
-              w.full_name
-         FROM bookings b
-         JOIN hotels h ON h.id = b.hotel_id
-         LEFT JOIN user_wallets w ON w.user_id = b.user_id
-        WHERE b.booking_ref = $1`,
-      [bookingRef],
-    );
-    return rows[0];
-  }
+  buildPrompt(e: BookingConfirmedEvent) {
+    const confirmed = e.confirmedAt ? new Date(e.confirmedAt) : new Date();
+    const month = (Number.isNaN(confirmed.getTime()) ? new Date() : confirmed).toLocaleString('en-US', { month: 'long' });
+    const traveller = e.travellerName ?? 'the traveller';
+    const hotel = [e.hotelName ?? 'their hotel', e.stars ? `(${e.stars}-star)` : null].filter(Boolean).join(' ');
+    const city = e.city ?? 'Tunisia';
+    const cancellation =
+      e.freeCancellation == null
+        ? null
+        : `Free cancellation: ${e.freeCancellation ? 'yes' : 'no (non-refundable, so remind them gently)'}.`;
 
-  private buildPrompt(b: BookingRow) {
-    const month = (b.created_at ?? new Date()).toLocaleString('en-US', { month: 'long' });
-    const traveller = b.full_name ?? 'the traveller';
     return {
       instructions: [
         'You are SmartTrip AI, a warm, practical local travel concierge for Tunisia.',
@@ -97,10 +91,12 @@ export class BriefingService {
         'Address the traveller by first name in a one-line greeting. No preamble, no closing remarks.',
       ].join('\n'),
       prompt: [
-        `Briefing for ${traveller}: ${b.nights} night(s) at ${b.hotel_name} (${b.stars}-star) in ${b.city}, Tunisia.`,
-        `Travel month: ${month}. Total paid: ${b.total_cost} TND.`,
-        `Free cancellation: ${b.free_cancellation ? 'yes' : 'no (non-refundable, so remind them gently)'}.`,
-      ].join('\n'),
+        `Briefing for ${traveller}: ${e.nights ?? 'a few'} night(s) at ${hotel} in ${city}, Tunisia.`,
+        `Travel month: ${month}.${e.totalCost != null ? ` Total paid: ${e.totalCost} TND.` : ''}`,
+        cancellation,
+      ]
+        .filter(Boolean)
+        .join('\n'),
     };
   }
 }

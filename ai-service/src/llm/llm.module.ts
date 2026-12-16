@@ -26,7 +26,7 @@ import { LLM_PROVIDER, type LLMProviderStrategy } from './llm-provider.strategy.
 
         const mock = new FallbackMockProvider(llm.embeddingDimensions);
         mock.logActivation(
-          llm.provider === 'mock' ? 'LLM_PROVIDER=mock' : 'GOOGLE_GENERATIVE_AI_API_KEY is not set',
+          llm.provider === 'mock' ? 'LLM_PROVIDER=mock' : 'GEMINI_API_KEY is not set',
         );
         return mock;
       },

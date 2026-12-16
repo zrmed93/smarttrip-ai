@@ -20,12 +20,14 @@ import org.springframework.context.annotation.Configuration;
 /**
  * RabbitMQ topology (declared by RabbitAdmin on first connection):
  *
- *   smarttrip.events (topic) --booking.confirmed--> smarttrip.booking.confirmed
+ *   smarttrip.events (topic) --booking.confirmed--> smarttrip.booking.confirmed   (booking -> ai-service)
+ *                            --booking.briefed---->  smarttrip.booking.briefed     (ai-service -> booking)
  *                                                    | x-dead-letter-exchange = smarttrip.dlx
  *   smarttrip.dlx (direct)  --booking.confirmed.dead--> smarttrip.dlq
+ *                           --booking.briefed.dead---->  smarttrip.dlq
  *
- * NOTE: ai-service must declare smarttrip.booking.confirmed with exactly the same arguments
- * (or passively), otherwise RabbitMQ rejects the declaration with PRECONDITION_FAILED.
+ * NOTE: ai-service declares both queues too, with exactly the same arguments; any difference makes
+ * RabbitMQ reject the declaration with PRECONDITION_FAILED.
  */
 @Configuration
 public class RabbitMqConfig {
@@ -51,6 +53,14 @@ public class RabbitMqConfig {
     }
 
     @Bean
+    Queue bookingBriefedQueue(MessagingProperties p) {
+        return QueueBuilder.durable(p.bookingBriefedQueue())
+                .deadLetterExchange(p.deadLetterExchange())
+                .deadLetterRoutingKey(p.bookingBriefedDeadLetterRoutingKey())
+                .build();
+    }
+
+    @Bean
     Queue deadLetterQueue(MessagingProperties p) {
         return QueueBuilder.durable(p.deadLetterQueue()).build();
     }
@@ -58,6 +68,16 @@ public class RabbitMqConfig {
     @Bean
     Binding bookingConfirmedBinding(Queue bookingConfirmedQueue, TopicExchange eventsExchange, MessagingProperties p) {
         return BindingBuilder.bind(bookingConfirmedQueue).to(eventsExchange).with(p.bookingConfirmedRoutingKey());
+    }
+
+    @Bean
+    Binding bookingBriefedBinding(Queue bookingBriefedQueue, TopicExchange eventsExchange, MessagingProperties p) {
+        return BindingBuilder.bind(bookingBriefedQueue).to(eventsExchange).with(p.bookingBriefedRoutingKey());
+    }
+
+    @Bean
+    Binding bookingBriefedDeadLetterBinding(Queue deadLetterQueue, DirectExchange deadLetterExchange, MessagingProperties p) {
+        return BindingBuilder.bind(deadLetterQueue).to(deadLetterExchange).with(p.bookingBriefedDeadLetterRoutingKey());
     }
 
     @Bean

@@ -5,6 +5,7 @@
 # Node & Angular
 node_modules/
 dist/
+dist-test/
 .angular/
 .npm/
 
@@ -19,3 +20,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Kubernetes secrets (copy of k8s/configmap-secret.example.yaml)
+k8s/configmap-secret.yaml

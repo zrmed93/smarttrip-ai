@@ -1,11 +1,14 @@
 -- =============================================================================
--- SmartTrip AI - PostgreSQL 16 bootstrap (booking-service transactional schema)
--- Executed once by the postgres image on first start (empty data volume).
+-- SmartTrip AI - booking_db schema + seed data (owned by booking-service)
 --
--- RAG embeddings for travel-policy PDFs are owned by ai-service, which creates
--- its own store at startup depending on VECTOR_STORE:
---   pgvector (default) -> extension "vector" + table document_chunks, here in PostgreSQL
---   qdrant             -> collection "policy_chunks" in the Qdrant container
+-- docker compose / k8s: run by db/00-create-databases.sh into booking_db as
+-- booking_user, after the isolated databases and roles have been created.
+-- Testcontainers (BookingFlowIT) runs it directly into the test database.
+--
+-- Database-per-service: ai-service owns ai_db (pgvector document_chunks,
+-- processed_events) and creates those tables itself at startup. It has no
+-- credentials for booking_db; the AI briefing comes back as a booking.briefed
+-- event that booking-service writes into bookings.ai_briefing.
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------

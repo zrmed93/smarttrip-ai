@@ -1,0 +1,70 @@
+# =============================================================================
+# Ingress (ingress-nginx) - the Kubernetes counterpart of /gateway/nginx.conf
+#
+#   http://smarttrip.local/api/ai/*    -> ai-service:3000       (streaming, unbuffered)
+#   http://smarttrip.local/api/core/*  -> booking-service:8080
+#   http://smarttrip.local/            -> frontend:80
+#
+# Two Ingress objects because ingress-nginx annotations apply per Ingress: only
+# the AI routes get proxy buffering disabled and long timeouts.
+# ingress-nginx generates and forwards X-Request-ID by default.
+#
+# Local cluster: add "127.0.0.1 smarttrip.local" to your hosts file.
+# TLS: add a "tls:" block with a cert-manager issuer for a real domain.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: smarttrip-ai
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/part-of: smarttrip-ai
+  annotations:
+    # Server-Sent Events / AI SDK UI message stream: flush every chunk immediately.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    # PDF policy uploads
+    nginx.ingress.kubernetes.io/proxy-body-size: 20m
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: smarttrip.local
+      http:
+        paths:
+          - path: /api/ai
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-service
+                port: { name: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: smarttrip-web
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/part-of: smarttrip-ai
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: smarttrip.local
+      http:
+        paths:
+          - path: /api/core
+            pathType: Prefix
+            backend:
+              service:
+                name: booking-service
+                port: { name: http }
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port: { name: http }

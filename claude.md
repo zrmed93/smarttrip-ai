@@ -7,8 +7,10 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	•  /frontend: Angular 22 (latest @angular/cli@latest, Standalone components, Signals, Zoneless, Tailwind CSS)
 	• /ai-service: Node.js 22+, TypeScript, NestJS (@nestjs/core, @nestjs/common, @nestjs/platform-express; modular AiModule / DocumentsModule / RabbitMqModule, global prefix api/ai), Vercel AI SDK (ai), @ai-sdk/google (Gemini free tier), zod, pdf-parse, pg, amqplib, @qdrant/js-client-rest
 	• /booking-service: Java 17+, Spring Boot 3.x, Spring Web, Spring Data JPA, Spring AMQP (RabbitMQ), PostgreSQL Driver, Maven
-	• /db: PostgreSQL 16 (init.sql) for transactional data only (hotels, wallets, bookings)
-	• Vector store (swappable, VECTOR_STORE=pgvector|qdrant): RAG embeddings of travel-policy chunks are owned by ai-service. Default pgvector = table document_chunks in PostgreSQL; optional qdrant = collection policy_chunks in Qdrant (polyglot persistence) via @qdrant/js-client-rest
+	• /db: PostgreSQL 16, database-per-service on one server: 00-create-databases.sh creates booking_db (role booking_user) and ai_db (role ai_user, pgvector extension) with CONNECT revoked from PUBLIC, then loads init.sql (booking schema + seed) into booking_db as booking_user
+	• /k8s: Kubernetes manifests (kustomize; StatefulSets for postgres/rabbitmq, Deployments + probes, ingress-nginx replacing the gateway). Render with kubectl kustomize --load-restrictor LoadRestrictionsNone k8s (the postgres-init ConfigMap is generated from /db).
+	• /sample-docs: Corporate_Travel_Policy_2026.pdf, the demo policy for RAG
+	• Vector store (swappable, VECTOR_STORE=pgvector|qdrant): RAG embeddings of travel-policy chunks are owned by ai-service. Default pgvector = table document_chunks in ai_db; optional qdrant = collection policy_chunks in Qdrant (polyglot persistence) via @qdrant/js-client-rest
 	• /gateway: Nginx reverse proxy (API Gateway pattern) routing /api/ai/* -> ai-service and /api/core/* -> booking-service
 • Infrastructure (docker-compose.yml):
 	• postgres (pgvector/pgvector:pg16), rabbitmq (rabbitmq:3-management-alpine on 5672 & 15672), qdrant (qdrant/qdrant on 6333 & 6334, optional compose profile "qdrant"), booking-service, ai-service, frontend, gateway.
@@ -24,12 +26,12 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Repository & DTO Pattern (booking-service): Strictly separate JPA Entities (Hotel, UserWallet, Booking) from public REST Request/Response DTOs.
 • Event-Driven Choreography & Idempotency (booking-service -> RabbitMQ -> ai-service):
 	• When a booking is confirmed (POST /api/core/bookings), Spring Boot deducts the wallet balance inside a @Transactional block and publishes a BookingConfirmedEvent (with unique eventId) to RabbitMQ exchange smarttrip.events (routingKey = booking.confirmed).
-	• ai-service consumes booking.confirmed idempotently, generates an AI packing & local travel briefing via Gemini, and updates bookings.ai_briefing in Postgres. Include a Dead Letter Queue (smarttrip.dlq) for failed messages.
+	• ai-service consumes booking.confirmed idempotently (eventId recorded in ai_db.processed_events), generates an AI packing & local travel briefing via Gemini from the event payload alone, and publishes BookingBriefedEvent (routingKey = booking.briefed, queue smarttrip.booking.briefed). booking-service consumes it and stores bookings.ai_briefing (UPDATE ... WHERE ai_briefing IS NULL). Failed messages go to the Dead Letter Queue (smarttrip.dlq).
 • Retry / Resilience Pattern (ai-service): Wrap HTTP tool calls to booking-service in a reusable fetchWithRetry helper (3 attempts, exponential backoff).
 
 3. Database Schema (/db/init.sql)
 
-• init.sql contains only booking-service's schema. ai-service creates its vector store at startup:
+• init.sql contains only booking-service's schema (booking_db). ai-service creates its own tables in ai_db at startup: processed_events (event_id UUID PRIMARY KEY, event_type, business_ref, processed_at) and its vector store:
 	• VECTOR_STORE=pgvector (default): CREATE EXTENSION IF NOT EXISTS vector; document_chunks (id SERIAL PRIMARY KEY, filename TEXT, content TEXT, embedding vector(768)) with an HNSW cosine index.
 	• VECTOR_STORE=qdrant: collection policy_chunks, one 768-dim Cosine vector per chunk, payload { filename, chunkIndex, content }, payload indexes on filename and chunkIndex.
 • hotels (id SERIAL PRIMARY KEY, name TEXT, city TEXT, stars INT, price_per_night DECIMAL(10,2), free_cancellation BOOLEAN)
@@ -60,8 +62,8 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 6. Microservices Conventions (apply to every change)
 
 • Service boundaries & data ownership:
-	• booking-service owns hotels, user_wallets, bookings; ai-service owns the vector store (document_chunks / policy_chunks).
-	• No cross-service DB writes. Single documented exception: ai-service writes bookings.ai_briefing (guarded by WHERE ai_briefing IS NULL). Do not add new exceptions; publish an event or call a REST endpoint instead.
+	• booking-service owns booking_db (hotels, user_wallets, bookings); ai-service owns ai_db (document_chunks, processed_events) or the Qdrant collection policy_chunks.
+	• No cross-service DB access, no exceptions: each service has credentials for its own database only. ai-service returns the briefing as a booking.briefed event; booking-service is the only writer of bookings. To share data, publish an event (carry what the consumer needs in the payload) or call a REST endpoint.
 	• Services communicate only via REST through the gateway (/api/core/*, /api/ai/*) or via RabbitMQ events. ai-service reads booking data over REST tools, never by joining booking tables for business logic.
 • Messaging contracts (RabbitMQ):
 	• All integration events go to topic exchange smarttrip.events. Routing key = <aggregate>.<pastTenseVerb> (booking.confirmed, booking.cancelled). Event class = <Aggregate><PastTenseVerb>Event.
@@ -87,6 +89,6 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Configuration:
 	• 12-factor: all config via environment variables with sane local defaults. No secrets in the repo; keep .env.example in sync when adding a variable.
 • Testing:
-	• booking-service: unit tests for services, Testcontainers ITs for the full flow (DB + RabbitMQ). ai-service: unit tests for consumers/handlers with mocked LLM and pool.
+	• booking-service: unit tests for services, Testcontainers ITs for the full flow (DB + RabbitMQ). ai-service: unit tests (node:test, npm test; *.spec.ts compiled to dist-test, excluded from the build) for consumers/handlers with mocked LLM, broker and pool.
 	• A new event is not done until a test covers: happy path, duplicate delivery (idempotent), and invalid payload (dead-lettered).
 • Procedures: use the add-domain-event skill (.claude/skills/add-domain-event) when adding a new event type end to end.

@@ -1,0 +1,135 @@
+# =============================================================================
+# ai-service (NestJS): RAG over travel policies, streaming chat with tools,
+# structured itineraries, booking.confirmed -> booking.briefed worker -> ai_db
+#
+# Replicas are competing consumers on smarttrip.booking.confirmed; duplicate
+# deliveries are absorbed by ai_db.processed_events and booking-service's
+# "WHERE ai_briefing IS NULL" guard.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-service
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/name: ai-service
+    app.kubernetes.io/part-of: smarttrip-ai
+spec:
+  selector:
+    app.kubernetes.io/name: ai-service
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-service
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/name: ai-service
+    app.kubernetes.io/component: ai-api
+    app.kubernetes.io/part-of: smarttrip-ai
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-service
+        app.kubernetes.io/component: ai-api
+        app.kubernetes.io/part-of: smarttrip-ai
+    spec:
+      # Long enough for an in-flight chat stream to finish on rollout.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # "node" user of node:22-alpine
+        runAsGroup: 1000
+      containers:
+        - name: ai-service
+          image: smarttrip/ai-service:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            # LLM_PROVIDER, GEMINI_*, VECTOR_STORE, BOOKING_SERVICE_URL, RABBITMQ_HOST/PORT, ...
+            - configMapRef: { name: smarttrip-config }
+          env:
+            - name: PORT
+              value: "3000"
+            - name: GEMINI_API_KEY
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: GEMINI_API_KEY } }
+            - name: DB_NAME
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: AI_DB_NAME } }
+            - name: DB_USER
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: AI_DB_USER } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: AI_DB_PASSWORD } }
+            - name: RABBITMQ_USER
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_USER } }
+            - name: RABBITMQ_PASSWORD
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_PASSWORD } }
+          # /api/ai/health answers as soon as the HTTP server is up and reports DB, vector store
+          # and RabbitMQ status in its body (RabbitMQ connects in the background with backoff).
+          startupProbe:
+            httpGet: { path: /api/ai/health, port: http }
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet: { path: /api/ai/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/ai/health, port: http }
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 192Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: tmp # PDF uploads are parsed in memory, but keep a writable /tmp for libraries
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ai-service
+  namespace: smarttrip
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ai-service
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ai-service
+  namespace: smarttrip
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-service

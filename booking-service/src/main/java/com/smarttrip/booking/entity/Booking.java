@@ -45,7 +45,7 @@ public class Booking {
     @Column(nullable = false)
     private BookingStatus status;
 
-    /** Written asynchronously by ai-service after consuming booking.confirmed. Read-only here. */
+    /** Filled asynchronously from the booking.briefed event (BookingBriefingService), never by JPA dirty checking. */
     @Column(name = "ai_briefing", insertable = false, updatable = false)
     private String aiBriefing;
 

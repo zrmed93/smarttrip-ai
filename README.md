@@ -1,0 +1,300 @@
+# SmartTrip AI — Event-Driven Travel & Expense Concierge
+
+> A polyglot microservices platform where an AI concierge plans business trips that comply with company policy, books hotels against a corporate wallet, and writes each traveller a personal briefing in the background.
+
+![SmartTrip AI Demo](./docs/demo.gif)
+
+**Angular 22** · **NestJS + Vercel AI SDK (Gemini)** · **Spring Boot 3 (Java 17)** · **RabbitMQ** · **PostgreSQL 16 + pgvector** · **Nginx API Gateway** · **Docker Compose / Kubernetes**
+
+---
+
+## What it does
+
+| | |
+|---|---|
+| **Policy-aware RAG** | Upload a corporate travel policy PDF. ai-service splits it into chunks, embeds them with Gemini and stores the vectors in pgvector. The chat agent cites the policy when it answers. |
+| **Tool-calling agent** | The chat streams token by token and calls three tools: `searchTravelPolicy`, `searchHotels` and `getWalletBalance`. The last two are live REST calls to the core service, made with retries. |
+| **Typed itineraries** | "Generate Official Itinerary" returns a Zod-validated JSON plan with the hotel, total cost in TND, whether it fits the budget, any **policy violation**, and a day-by-day schedule. |
+| **Transactional booking** | "Confirm & Pay" debits the wallet with a row-level lock in one ACID transaction, then publishes `booking.confirmed`. |
+| **Async AI briefing** | A worker consumes the event, generates a packing list and local tips, and publishes `booking.briefed`. The trip card then shows an **AI Briefing** badge. |
+
+---
+
+## System architecture
+
+```
+                           ┌───────────────────────────────────────┐
+                           │       Browser · Angular 22 SPA        │
+                           │   Signals · Zoneless · Tailwind CSS   │
+                           └───────────────────┬───────────────────┘
+                                               │  HTTP + SSE   http://localhost
+                           ┌───────────────────▼───────────────────┐
+                           │        Nginx API Gateway  :80         │
+                           │  routing · X-Request-Id propagation   │
+                           │   proxy_buffering off on /api/ai/*    │
+                           └───────────────────┬───────────────────┘
+              ┌────────────────────────────────┼────────────────────────────────┐
+              │ /                              │ /api/ai/*                      │ /api/core/*
+┌─────────────▼─────────────┐    ┌─────────────▼─────────────┐    ┌─────────────▼─────────────┐
+│ frontend  (nginx :80)     │    │ ai-service · NestJS :3000 │    │ booking-service :8080     │
+│ Angular static build      │    │ RAG over policy PDFs      │    │ Spring Boot 3 · JPA       │
+│                           │    │ streaming chat + 3 tools  │───►│ hotels·wallets·bookings   │
+│                           │    │ itinerary (Zod schema)    │REST│ ACID wallet debit         │
+│                           │    │ booking.confirmed worker  │    │ publish after commit      │
+│                           │    │ LLM: Gemini | Mock        │    │ booking.briefed consumer  │
+└───────────────────────────┘    └───────┬───────────┬───────┘    └───────┬───────────┬───────┘
+                                         │           ▲                    │           ▲
+                                     pub │           │ sub            pub │           │ sub
+                                 ┌───────▼───────────┴────────────────────▼───────────┴───────┐
+                                 │ RabbitMQ · exchange smarttrip.events (topic)               │
+                                 │ booking.confirmed → q smarttrip.booking.confirmed          │
+                                 │ booking.briefed   → q smarttrip.booking.briefed            │
+                                 │ nack(requeue=false) → smarttrip.dlx → smarttrip.dlq        │
+                                 └────────────────────────────────────────────────────────────┘
+
+                                 Database-per-service · PostgreSQL 16 + pgvector
+                                 ┌───────────────────────────┐    ┌───────────────────────────┐
+                                 │ ai_db ◄─ ai-service       │    │ booking_db ◄─ booking-svc │
+                                 │ role: ai_user             │    │ role: booking_user        │
+                                 │ document_chunks (768-d)   │    │ hotels · user_wallets     │
+                                 │   + HNSW cosine index     │    │ bookings (+ ai_briefing)  │
+                                 │ processed_events (inbox)  │    │                           │
+                                 └───────────────────────────┘    └───────────────────────────┘
+                                 One server, two databases; CONNECT revoked from PUBLIC,
+                                 so neither role can reach the other service's data.
+                                 (VECTOR_STORE=qdrant moves the vectors to Qdrant.)
+```
+
+**Data ownership.** Each service has its own database and its own role, and neither role can connect to the other database. ai-service never reads or writes `booking_db`:
+
+- It gets booking data from the event payload and from REST tools.
+- It returns the generated briefing as an event, which booking-service writes to its own table.
+
+### Booking → briefing flow (choreography, no orchestrator)
+
+```
+ Angular        booking-service                    RabbitMQ                      ai-service
+    │ POST /api/core/bookings │                         │                              │
+    │────────────────────────►│ BEGIN                   │                              │
+    │                         │  SELECT wallet FOR UPDATE                              │
+    │                         │  debit, INSERT booking  │                              │
+    │                         │ COMMIT                  │                              │
+    │                         │── AFTER_COMMIT ────────►│ booking.confirmed            │
+    │◄─── 201 + new balance ──│  (confirms, mandatory)  │─────────────────────────────►│ eventId in processed_events? ─► ack (dup)
+    │                         │                         │                              │ Gemini briefing (3x backoff)
+    │                         │                         │◄──── booking.briefed ────────│ publish (confirms) → record eventId → ack
+    │                         │◄────────────────────────│                              │
+    │                         │ UPDATE bookings SET ai_briefing=…                      │
+    │                         │   WHERE booking_ref=… AND ai_briefing IS NULL  (idempotent)
+    │ GET /api/core/bookings/1 (poll) → aiBriefingReady: true → "AI Briefing" badge     │
+```
+
+Any message that is malformed, fails schema validation, or keeps failing after in-process retries is rejected with `requeue=false` and lands in **`smarttrip.dlq`**. Nothing is ever requeued in a loop.
+
+---
+
+## Design patterns & system design decisions
+
+| Pattern / decision | Where | Why it matters |
+|---|---|---|
+| **Database-per-Service** | `booking_db` (booking-service) and `ai_db` (ai-service), each with its own role. `CONNECT` is revoked from `PUBLIC` ([db/00-create-databases.sh](db/00-create-databases.sh)). | No shared tables and no cross-service joins. The schemas can change and scale independently. The only way into another service's data is its API or its events. |
+| **Strategy — LLM provider** | `LLMProviderStrategy` → `GeminiProvider` / `FallbackMockProvider`, injected via a NestJS DI token ([ai-service/src/llm](ai-service/src/llm)). | The backend is swappable without touching business logic. The app keeps working without an API key, and an LLM outage degrades to the mock instead of an error page. |
+| **Strategy — vector store** | `VectorStore` → `PgVectorStore` / `QdrantVectorStore`, selected by `VECTOR_STORE` ([ai-service/src/vector-store](ai-service/src/vector-store)). | Polyglot persistence on demand. pgvector replaces a document atomically in one transaction; Qdrant uses deterministic point ids. |
+| **Event-Driven Choreography** | `booking.confirmed` (Java → Node) and `booking.briefed` (Node → Java) on topic exchange `smarttrip.events`. | Services stay decoupled in time and in code. A booking succeeds even when the AI or the LLM is down, and the briefing arrives later. |
+| **Idempotent consumers** | ai-service: `ai_db.processed_events` (eventId inbox). booking-service: `UPDATE … WHERE ai_briefing IS NULL`. | At-least-once delivery becomes effectively-once processing. A redelivery never calls the LLM twice and never overwrites a briefing. |
+| **Dead Letter Queue** | `x-dead-letter-exchange = smarttrip.dlx` → `smarttrip.dlq`, with manual acks and `requeue=false` on permanent failure. | Poison messages are isolated for inspection instead of blocking the queue or looping forever. |
+| **Publish after commit** | `@TransactionalEventListener(AFTER_COMMIT)`, publisher confirms, `mandatory=true`, persistent messages. | Consumers never see an event for a booking that was rolled back. The known gap and its upgrade path (Transactional Outbox) are documented below. |
+| **Retry with Exponential Backoff** | `withRetry` / `fetchWithRetry` (3 attempts, jitter, per-attempt timeout, 4xx fail fast) in [ai-service/src/common/retry.ts](ai-service/src/common/retry.ts). The Java consumer retries DB errors the same way. | Transient network, LLM and DB failures heal in-process. Permanent ones fail fast and go to the DLQ. |
+| **API Gateway** | Nginx ([gateway/nginx.conf](gateway/nginx.conf)) in Compose; ingress-nginx ([k8s/ingress.yaml](k8s/ingress.yaml)) in Kubernetes. | One origin, so no CORS in production. Routing is centralised, `X-Request-Id` is propagated, and streaming is handled at the edge (`proxy_buffering off`). |
+| **Repository + DTO** | JPA entities (`Hotel`, `UserWallet`, `Booking`) never leave the service layer. Java records serve as request/response DTOs, with Bean Validation and RFC 7807 `ProblemDetail` errors. | The public API stays stable while the persistence model evolves. Inputs are validated at the boundary. |
+| **Contract-first events** | Java `record` ⇄ Zod schema, changed in the same commit. New fields are additive and `.nullish()` on the consumer. | Producer and consumer can be deployed independently without breaking each other. |
+| **Resilient startup** | The AMQP connection runs in the background with backoff and auto-reconnect. Healthchecks report DB, vector store and broker status. | The HTTP API starts even if RabbitMQ is down. `depends_on: service_healthy` orders startup. |
+
+---
+
+## Quick start
+
+**Prerequisites:** Docker Desktop (or Docker Engine + Compose v2). A free [Gemini API key](https://aistudio.google.com/apikey) is optional: without one, the app runs in offline demo mode with the mock LLM.
+
+```bash
+git clone <this-repo> smarttrip-ai && cd smarttrip-ai
+
+cp .env.example .env          # optional: set GEMINI_API_KEY=... in .env
+docker compose up --build     # first build takes a few minutes (Maven + Angular)
+```
+
+When all containers report `healthy` (`docker compose ps`), open:
+
+| URL | What |
+|---|---|
+| **http://localhost** | The app, through the API gateway |
+| http://localhost/api/core/swagger-ui.html | booking-service OpenAPI / Swagger UI |
+| http://localhost/api/ai/health | ai-service health: LLM provider, DB, vector store, RabbitMQ |
+| http://localhost:15672 | RabbitMQ management (`smarttrip` / `smarttrip`, or your `.env` values) |
+
+> **Port 80 already in use** (IIS, Skype, another web server)? Set `GATEWAY_PORT=8000` in `.env` and open http://localhost:8000.
+>
+> **Upgrading from an older checkout?** The databases are created on the first start of an empty volume. Run `docker compose down -v` once to recreate them as `booking_db` / `ai_db`.
+
+Optional Qdrant vector store: `VECTOR_STORE=qdrant docker compose --profile qdrant up --build`.
+
+---
+
+## Try it: end-to-end demo with the sample policy
+
+[sample-docs/Corporate_Travel_Policy_2026.pdf](sample-docs/Corporate_Travel_Policy_2026.pdf) is a realistic policy. Its key rules:
+
+| Rule | Limit |
+|---|---|
+| Nightly cap | Tunis 280 TND · Hammamet/Sousse 240 TND · Djerba 260 TND |
+| Star rating | 3★ and 4★ only. 5★ needs CTO / VP Operations approval. |
+| Cancellation | Free cancellation is mandatory |
+| Trip length | At most 4 consecutive nights |
+| Meals | 65 TND per day |
+
+The seeded demo user is **Ahmed Ben Ali**, wallet **1,500.00 TND**.
+
+1. **Upload the policy.** In the left column, use *PDF Policy Uploader* and pick `sample-docs/Corporate_Travel_Policy_2026.pdf`, or:
+   ```bash
+   curl -F "file=@sample-docs/Corporate_Travel_Policy_2026.pdf" http://localhost/api/ai/documents/upload
+   ```
+2. **Ask the agent** in the chat. You'll see tool calls stream in:
+   - *"What's the maximum nightly rate in Hammamet, and are 5-star hotels allowed?"* calls `searchTravelPolicy` and answers 240 TND, with 5★ only with approval.
+   - *"Find me a hotel in Hammamet under 200 TND for 3 nights. Can I afford it?"* calls `searchHotels` and `getWalletBalance`.
+3. **Test the guardrails.** Ask for *"3 nights at Yasmine Beach Resort in Hammamet"*, then click **Generate Official Itinerary**. The card shows `withinBudget` and a `policyViolationReason`: 5★, and 395 TND is over the 240 TND cap. Try *Sousse Pearl Marina* (no free cancellation) or a 5-night trip too.
+4. **Book a compliant trip.** Ask for *"3 nights at Les Orangers Garden Hotel in Hammamet"* (3★, 160 TND, free cancellation), generate the itinerary, then click **Confirm & Pay with Wallet**. The wallet card drops to **1,020.00 TND** immediately.
+5. **Watch the event flow.** Within a few seconds the trip in *My Trips* gets an **AI Briefing** badge with a packing list, local tips and phrases. In RabbitMQ management, look at `smarttrip.booking.confirmed`, `smarttrip.booking.briefed` and `smarttrip.dlq`. Follow it in the logs:
+   ```bash
+   docker compose logs -f booking-service ai-service | grep -E "eventId|bookingRef"
+   ```
+
+Streaming check from the terminal (tokens arrive progressively through the gateway):
+```bash
+curl -N http://localhost/api/ai/chat -H "Content-Type: application/json" \
+  -d '{"messages":[{"id":"1","role":"user","parts":[{"type":"text","text":"What is the meal allowance?"}]}]}'
+```
+
+---
+
+## API
+
+All routes go through the gateway (`http://localhost`).
+
+| Method | Path | Service | Description |
+|---|---|---|---|
+| `GET` | `/api/core/hotels?city=&maxPrice=` | booking | Search the hotel catalogue |
+| `GET` | `/api/core/wallets/{userId}` | booking | Wallet balance (TND) |
+| `POST` | `/api/core/bookings` | booking | `{userId, hotelId, nights}`: checks balance, debits, saves, publishes `booking.confirmed` |
+| `GET` | `/api/core/bookings/{userId}` | booking | Trips, including the async `aiBriefing` |
+| `POST` | `/api/ai/documents/upload` | ai | Multipart PDF: parse, chunk (500/50), embed, store. Re-uploading replaces the document's chunks. |
+| `GET` | `/api/ai/documents` | ai | Indexed documents and chunk counts |
+| `POST` | `/api/ai/chat` | ai | Streaming chat (AI SDK UI message stream) with 3 tools |
+| `POST` | `/api/ai/itinerary` | ai | `generateObject` + Zod: typed itinerary with budget and policy check |
+| `GET` | `/api/ai/health` · `/actuator/health` | both | Liveness, plus DB / broker / vector store status |
+
+### Event contracts (`smarttrip.events`, topic)
+
+| Routing key | Producer → consumer | Queue (→ DLQ) | Payload | Idempotency guard |
+|---|---|---|---|---|
+| `booking.confirmed` | booking-service → ai-service | `smarttrip.booking.confirmed` (`booking.confirmed.dead`) | `eventId, bookingRef, hotelName, city, nights, stars?, freeCancellation?, totalCost?, travellerName?, confirmedAt?` | `ai_db.processed_events` (eventId) |
+| `booking.briefed` | ai-service → booking-service | `smarttrip.booking.briefed` (`booking.briefed.dead`) | `eventId, bookingRef, briefing, sourceEventId?` | `WHERE ai_briefing IS NULL` |
+
+Every message has `message-id = eventId`, an `eventType` header, persistent delivery mode, `application/json` content, no `__TypeId__`, and `x-request-id` when there is one.
+
+---
+
+## Configuration
+
+All configuration comes from environment variables (12-factor), with working defaults. See [.env.example](.env.example).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | *(empty → mock LLM)* | Google Gemini key for chat, tools, JSON and embeddings |
+| `LLM_PROVIDER` | `gemini` | `gemini` \| `mock` |
+| `GEMINI_CHAT_MODEL` / `GEMINI_EMBEDDING_MODEL` | `gemini-3.5-flash` / `gemini-embedding-001` | Models (embeddings truncated to 768 dims) |
+| `VECTOR_STORE` | `pgvector` | `pgvector` (ai_db) \| `qdrant` |
+| `BOOKING_DB_USER` / `BOOKING_DB_PASSWORD` | `booking_user` / `booking_pass` | booking-service credentials (booking_db only) |
+| `AI_DB_USER` / `AI_DB_PASSWORD` | `ai_user` / `ai_pass` | ai-service credentials (ai_db only) |
+| `POSTGRES_ADMIN_USER` / `POSTGRES_ADMIN_PASSWORD` | `postgres` / `postgres` | Superuser, used only by the init script |
+| `RABBITMQ_USER` / `RABBITMQ_PASSWORD` | `smarttrip` / `smarttrip` | Broker credentials |
+| `GATEWAY_PORT` | `80` | Host port of the gateway |
+
+---
+
+## Tests & quality gates
+
+```bash
+# booking-service: unit tests + Testcontainers ITs (real Postgres + RabbitMQ; needs Docker)
+cd booking-service && ./mvnw clean verify          # Windows: mvnw.cmd clean verify
+
+# ai-service: typecheck/build + node:test unit tests (mocked LLM, broker and DB)
+cd ai-service && npm ci && npm run build && npm test
+
+# frontend: production build + Vitest
+cd frontend && npm ci && npm run build && npx ng test --watch=false
+```
+
+Every event is covered for the **happy path**, **duplicate delivery** (idempotent, no second side effect) and **invalid payload** (dead-lettered).
+- `BookingFlowIT` drives real HTTP → Postgres → RabbitMQ, including `booking.briefed` stored exactly once and the DLQ routing.
+- `booking-confirmed.consumer.spec.ts` covers the ai-service side.
+
+---
+
+## Kubernetes (bonus)
+
+Production-style manifests live in [k8s/](k8s). They include StatefulSets with PVCs for Postgres and RabbitMQ, and Deployments with startup, readiness and liveness probes, resource requests and limits, rolling updates, PodDisruptionBudgets, an HPA for ai-service, and a non-root, read-only root filesystem where the image allows it. ingress-nginx replaces the Compose gateway, with buffering disabled on the AI routes for streaming.
+
+```bash
+# 1. Build images and make them visible to your cluster (kind shown; minikube: `minikube image load`)
+docker build -t smarttrip/booking-service:1.0.0 booking-service
+docker build -t smarttrip/ai-service:1.0.0      ai-service
+docker build -t smarttrip/frontend:1.0.0        frontend
+kind load docker-image smarttrip/booking-service:1.0.0 smarttrip/ai-service:1.0.0 smarttrip/frontend:1.0.0
+
+# 2. Configure secrets (git-ignored copy)
+cp k8s/configmap-secret.example.yaml k8s/configmap-secret.yaml   # set GEMINI_API_KEY, passwords
+
+# 3. Deploy (the flag lets kustomize reuse /db as the Postgres bootstrap ConfigMap)
+kubectl kustomize --load-restrictor LoadRestrictionsNone k8s | kubectl apply -f -
+kubectl -n smarttrip get pods -w
+
+# 4. Browse: requires ingress-nginx; add "127.0.0.1 smarttrip.local" to your hosts file
+open http://smarttrip.local
+```
+
+| File | Contents |
+|---|---|
+| `namespace.yaml`, `kustomization.yaml` | `smarttrip` namespace; one-command apply; `postgres-init` ConfigMap generated from `/db` |
+| `configmap-secret.example.yaml` | `smarttrip-config` (non-secret settings) and `smarttrip-secrets` (API key, DB and broker passwords) |
+| `postgres.yaml` | pgvector StatefulSet + headless Service. Creates `booking_db` and `ai_db` on first start. |
+| `rabbitmq.yaml` | Broker StatefulSet + Service (AMQP and management) |
+| `booking-service.yaml` | Deployment (2 replicas, Actuator probes) + Service + PDB |
+| `ai-service.yaml` | Deployment (competing consumers) + Service + HPA + PDB |
+| `frontend.yaml` | Deployment + Service |
+| `ingress.yaml` | `/api/ai` (streaming annotations), `/api/core`, `/` |
+
+---
+
+## Project structure
+
+```
+smarttrip-ai/
+├── frontend/          Angular 22 — standalone components, Signals, zoneless, Tailwind CSS
+├── ai-service/        NestJS — AiModule (chat, itinerary), DocumentsModule (RAG), RabbitMqModule
+│   └── src/{llm,vector-store,rabbitmq,booking-client,common,config}
+├── booking-service/   Spring Boot 3 — controller / service / repository / entity / dto / event / messaging
+├── gateway/           nginx.conf — API Gateway
+├── db/                00-create-databases.sh (booking_db + ai_db, roles), init.sql (booking schema + seed)
+├── k8s/               Kubernetes manifests (kustomize)
+├── sample-docs/       Corporate_Travel_Policy_2026.pdf
+└── docker-compose.yml
+```
+
+---
+
+## Trade-offs & next steps
+
+- **Event loss window.** booking-service publishes after commit with confirms. If the broker is unreachable at that moment, the event is logged but lost; the booking itself is safe. The upgrade path is a **Transactional Outbox**: write the event in the same transaction and relay it with a poller or CDC (Debezium).
+- **One Postgres server, two databases.** The services are isolated at the database and role level, which is enough to enforce ownership. In production each database would get its own instance.
+- **No authentication, by design.** A demo user (`userId = 1`) is pre-seeded. A real deployment would put OIDC at the gateway and propagate the user identity in a JWT.
+- **Observability.** `X-Request-Id` is propagated from the gateway through the services and into AMQP headers, and every event log line carries `eventId` and `bookingRef`. The next steps are OpenTelemetry traces and RED metrics.

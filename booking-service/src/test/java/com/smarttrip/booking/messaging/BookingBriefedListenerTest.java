@@ -1,0 +1,139 @@
+package com.smarttrip.booking.messaging;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rabbitmq.client.Channel;
+import com.smarttrip.booking.event.BookingBriefedEvent;
+import com.smarttrip.booking.exception.ResourceNotFoundException;
+import com.smarttrip.booking.service.BookingBriefingService;
+import com.smarttrip.booking.service.BookingBriefingService.Outcome;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.dao.QueryTimeoutException;
+
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class BookingBriefedListenerTest {
+
+    private static final long TAG = 7L;
+    private static final jakarta.validation.ValidatorFactory VALIDATORS = Validation.buildDefaultValidatorFactory();
+
+    @Mock private BookingBriefingService briefingService;
+    @Mock private Channel channel;
+
+    private BookingBriefedListener listener;
+
+    @BeforeEach
+    void setUp() {
+        Validator validator = VALIDATORS.getValidator();
+        listener = new BookingBriefedListener(briefingService, new ObjectMapper(), validator, 1);
+    }
+
+    @AfterAll
+    static void closeValidators() {
+        VALIDATORS.close();
+    }
+
+    @Test
+    void storesBriefingAndAcks() throws Exception {
+        UUID ref = UUID.randomUUID();
+        when(briefingService.applyBriefing(any())).thenReturn(Outcome.UPDATED);
+
+        listener.onMessage(message(validJson(ref)), channel);
+
+        verify(briefingService).applyBriefing(new BookingBriefedEvent(
+                UUID.fromString("11111111-1111-4111-8111-111111111111"), ref, "### Packing list\n- Sunscreen", null));
+        verify(channel).basicAck(TAG, false);
+        verify(channel, never()).basicReject(anyLong(), anyBoolean());
+    }
+
+    @Test
+    void duplicateDeliveryIsAckedWithoutError() throws Exception {
+        when(briefingService.applyBriefing(any())).thenReturn(Outcome.ALREADY_BRIEFED);
+
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+
+        verify(channel).basicAck(TAG, false);
+    }
+
+    @Test
+    void malformedJsonIsDeadLettered() throws Exception {
+        listener.onMessage(message("{not json"), channel);
+
+        verifyNoInteractions(briefingService);
+        verify(channel).basicReject(TAG, false);
+    }
+
+    @Test
+    void schemaInvalidPayloadIsDeadLettered() throws Exception {
+        // bookingRef missing, briefing blank
+        listener.onMessage(message("{\"eventId\":\"11111111-1111-4111-8111-111111111111\",\"briefing\":\" \"}"), channel);
+
+        verifyNoInteractions(briefingService);
+        verify(channel).basicReject(TAG, false);
+    }
+
+    @Test
+    void unknownBookingIsDeadLetteredWithoutRetry() throws Exception {
+        when(briefingService.applyBriefing(any())).thenThrow(new ResourceNotFoundException("Booking", "x"));
+
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+
+        verify(briefingService, times(1)).applyBriefing(any());
+        verify(channel).basicReject(TAG, false);
+    }
+
+    @Test
+    void transientFailureIsRetriedThreeTimesThenDeadLettered() throws Exception {
+        when(briefingService.applyBriefing(any())).thenThrow(new QueryTimeoutException("db slow"));
+
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+
+        verify(briefingService, times(BookingBriefedListener.MAX_ATTEMPTS)).applyBriefing(any());
+        verify(channel).basicReject(TAG, false);
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
+    }
+
+    @Test
+    void transientFailureThatRecoversIsAcked() throws Exception {
+        when(briefingService.applyBriefing(any()))
+                .thenThrow(new QueryTimeoutException("db slow"))
+                .thenReturn(Outcome.UPDATED);
+
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+
+        verify(briefingService, times(2)).applyBriefing(any());
+        verify(channel).basicAck(TAG, false);
+    }
+
+    private static String validJson(UUID bookingRef) {
+        return """
+                {"eventId":"11111111-1111-4111-8111-111111111111","bookingRef":"%s",
+                 "briefing":"### Packing list\\n- Sunscreen"}""".formatted(bookingRef);
+    }
+
+    private static Message message(String body) {
+        MessageProperties props = new MessageProperties();
+        props.setDeliveryTag(TAG);
+        props.setMessageId("11111111-1111-4111-8111-111111111111");
+        return new Message(body.getBytes(StandardCharsets.UTF_8), props);
+    }
+}

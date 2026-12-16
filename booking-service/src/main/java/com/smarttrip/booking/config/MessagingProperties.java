@@ -9,6 +9,9 @@ public record MessagingProperties(
         String bookingConfirmedRoutingKey,
         String deadLetterExchange,
         String deadLetterQueue,
-        String deadLetterRoutingKey
+        String deadLetterRoutingKey,
+        String bookingBriefedQueue,
+        String bookingBriefedRoutingKey,
+        String bookingBriefedDeadLetterRoutingKey
 ) {
 }

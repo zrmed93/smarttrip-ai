@@ -75,6 +75,11 @@ class BookingServiceTest {
         assertThat(event.getValue().hotelName()).isEqualTo("Les Orangers Garden Hotel");
         assertThat(event.getValue().city()).isEqualTo("Hammamet");
         assertThat(event.getValue().nights()).isEqualTo(3);
+        assertThat(event.getValue().stars()).isEqualTo(3);
+        assertThat(event.getValue().freeCancellation()).isTrue();
+        assertThat(event.getValue().totalCost()).isEqualByComparingTo("480.00");
+        assertThat(event.getValue().travellerName()).isEqualTo("Ahmed Ben Ali");
+        assertThat(event.getValue().confirmedAt()).isNotNull();
     }
 
     @Test

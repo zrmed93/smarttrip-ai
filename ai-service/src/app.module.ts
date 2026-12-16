@@ -12,7 +12,7 @@ import { VectorStoreModule } from './vector-store/vector-store.module.js';
   imports: [
     // Global infrastructure
     ConfigModule,
-    DatabaseModule, // PostgreSQL: bookings (briefing worker), and document_chunks when VECTOR_STORE=pgvector
+    DatabaseModule, // PostgreSQL ai_db: processed_events, and document_chunks when VECTOR_STORE=pgvector
     VectorStoreModule, // VectorStore strategy: pgvector (default) | qdrant
     LlmModule,
     // Feature modules

@@ -11,6 +11,8 @@ const envSchema = z.object({
   // LLM provider strategy: "gemini" (default) or "mock". When "gemini" is requested
   // but no API key is set, the service falls back to the mock provider with a warning.
   LLM_PROVIDER: z.enum(['gemini', 'mock']).default('gemini'),
+  // GEMINI_API_KEY is the documented name; GOOGLE_GENERATIVE_AI_API_KEY (the AI SDK default) still works.
+  GEMINI_API_KEY: z.string().optional(),
   GOOGLE_GENERATIVE_AI_API_KEY: z.string().optional(),
   GEMINI_CHAT_MODEL: z.string().default('gemini-3.5-flash'),
   // text-embedding-004 was retired by Google; gemini-embedding-001 truncated to
@@ -18,12 +20,13 @@ const envSchema = z.object({
   GEMINI_EMBEDDING_MODEL: z.string().default('gemini-embedding-001'),
   EMBEDDING_DIMENSIONS: z.coerce.number().int().positive().default(768),
 
-  // PostgreSQL (same variable names as booking-service / docker-compose)
+  // PostgreSQL, database-per-service: ai-service owns ai_db (vector chunks, processed_events)
+  // and has no credentials for booking_db. Defaults target the docker-compose Postgres on host port 5433.
   DB_HOST: z.string().default('localhost'),
   DB_PORT: z.coerce.number().int().positive().default(5433),
-  POSTGRES_DB: z.string().default('smarttrip'),
-  POSTGRES_USER: z.string().default('smarttrip'),
-  POSTGRES_PASSWORD: z.string().default('smarttrip'),
+  DB_NAME: z.string().default('ai_db'),
+  DB_USER: z.string().default('ai_user'),
+  DB_PASSWORD: z.string().default('ai_pass'),
 
   // Vector store strategy for RAG chunks: "pgvector" (default, PostgreSQL) or "qdrant".
   VECTOR_STORE: z.enum(['pgvector', 'qdrant']).default('pgvector'),
@@ -38,6 +41,15 @@ const envSchema = z.object({
   RABBITMQ_USER: z.string().default('smarttrip'),
   RABBITMQ_PASSWORD: z.string().default('smarttrip'),
   RABBITMQ_PREFETCH: z.coerce.number().int().positive().default(2),
+  // Topology names: must match booking-service application.yml (smarttrip.messaging.*)
+  RABBITMQ_EXCHANGE: z.string().default('smarttrip.events'),
+  RABBITMQ_DEAD_LETTER_EXCHANGE: z.string().default('smarttrip.dlx'),
+  RABBITMQ_DEAD_LETTER_QUEUE: z.string().default('smarttrip.dlq'),
+  RABBITMQ_BOOKING_CONFIRMED_QUEUE: z.string().default('smarttrip.booking.confirmed'),
+  RABBITMQ_BOOKING_CONFIRMED_ROUTING_KEY: z.string().default('booking.confirmed'),
+  RABBITMQ_BOOKING_BRIEFED_QUEUE: z.string().default('smarttrip.booking.briefed'),
+  RABBITMQ_BOOKING_BRIEFED_ROUTING_KEY: z.string().default('booking.briefed'),
+  RABBITMQ_PUBLISH_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
 
   // booking-service base URL (direct service-to-service call, not through the gateway)
   BOOKING_SERVICE_URL: z.string().url().default('http://localhost:8080'),
@@ -64,16 +76,31 @@ export type AppConfig = {
   rabbitmq: {
     url: string;
     prefetch: number;
+    publishTimeoutMs: number;
     exchange: string;
-    routingKey: string;
-    queue: string;
     deadLetterExchange: string;
-    deadLetterRoutingKey: string;
     deadLetterQueue: string;
+    /** Consumed: booking-service -> ai-service. */
+    bookingConfirmed: EventRoute;
+    /** Published: ai-service -> booking-service. */
+    bookingBriefed: EventRoute;
   };
   bookingService: { baseUrl: string; timeoutMs: number };
   demoUserId: number;
 };
+
+/** One event type: its routing key, its durable queue and the routing key used when it is dead-lettered. */
+export interface EventRoute {
+  routingKey: string;
+  queue: string;
+  deadLetterRoutingKey: string;
+}
+
+const route = (routingKey: string, queue: string): EventRoute => ({
+  routingKey,
+  queue,
+  deadLetterRoutingKey: `${routingKey}.dead`,
+});
 
 export const APP_CONFIG = Symbol('APP_CONFIG');
 
@@ -84,7 +111,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error(`Invalid environment configuration: ${issues}`);
   }
   const e = parsed.data;
-  const apiKey = e.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || undefined;
+  const apiKey = e.GEMINI_API_KEY?.trim() || e.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || undefined;
 
   return {
     port: e.PORT,
@@ -99,9 +126,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     db: {
       host: e.DB_HOST,
       port: e.DB_PORT,
-      database: e.POSTGRES_DB,
-      user: e.POSTGRES_USER,
-      password: e.POSTGRES_PASSWORD,
+      database: e.DB_NAME,
+      user: e.DB_USER,
+      password: e.DB_PASSWORD,
     },
     vectorStore: {
       provider: e.VECTOR_STORE,
@@ -114,14 +141,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     rabbitmq: {
       url: `amqp://${encodeURIComponent(e.RABBITMQ_USER)}:${encodeURIComponent(e.RABBITMQ_PASSWORD)}@${e.RABBITMQ_HOST}:${e.RABBITMQ_PORT}`,
       prefetch: e.RABBITMQ_PREFETCH,
+      publishTimeoutMs: e.RABBITMQ_PUBLISH_TIMEOUT_MS,
       // Topology must match booking-service RabbitMqConfig exactly (same queue arguments),
       // otherwise RabbitMQ answers PRECONDITION_FAILED on declaration.
-      exchange: 'smarttrip.events',
-      routingKey: 'booking.confirmed',
-      queue: 'smarttrip.booking.confirmed',
-      deadLetterExchange: 'smarttrip.dlx',
-      deadLetterRoutingKey: 'booking.confirmed.dead',
-      deadLetterQueue: 'smarttrip.dlq',
+      exchange: e.RABBITMQ_EXCHANGE,
+      deadLetterExchange: e.RABBITMQ_DEAD_LETTER_EXCHANGE,
+      deadLetterQueue: e.RABBITMQ_DEAD_LETTER_QUEUE,
+      bookingConfirmed: route(e.RABBITMQ_BOOKING_CONFIRMED_ROUTING_KEY, e.RABBITMQ_BOOKING_CONFIRMED_QUEUE),
+      bookingBriefed: route(e.RABBITMQ_BOOKING_BRIEFED_ROUTING_KEY, e.RABBITMQ_BOOKING_BRIEFED_QUEUE),
     },
     bookingService: {
       baseUrl: e.BOOKING_SERVICE_URL.replace(/\/+$/, ''),

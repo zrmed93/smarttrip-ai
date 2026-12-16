@@ -1,26 +1,61 @@
 name: smarttrip-ai
 
+# =============================================================================
+# SmartTrip AI - local stack
+#
+#   docker compose up --build        ->  http://localhost   (gateway, port 80)
+#
+# Configuration comes from ./.env (copy .env.example). Compose reads it for the
+# ${VAR:-default} interpolation below, so only the variables each container needs
+# are injected into it; every variable has a working default.
+#
+# Startup order is driven by healthchecks:
+#   postgres, rabbitmq  ->  booking-service, ai-service  ->  frontend  ->  gateway
+# =============================================================================
+
+x-rabbitmq-env: &rabbitmq-env
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_USER: ${RABBITMQ_USER:-smarttrip}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-smarttrip}
+
 services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 + pgvector: ONE server, TWO isolated databases (database-per-service)
+  #   booking_db / booking_user  -> booking-service only
+  #   ai_db      / ai_user       -> ai-service only
+  # Created by db/00-create-databases.sh on the first start of an empty volume.
+  # ---------------------------------------------------------------------------
   postgres:
     image: pgvector/pgvector:pg16
     container_name: smarttrip-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-smarttrip}
-      POSTGRES_USER: ${POSTGRES_USER:-smarttrip}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smarttrip}
+      # Superuser: used only by the init script, never by the services.
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+      BOOKING_DB_NAME: booking_db
+      BOOKING_DB_USER: ${BOOKING_DB_USER:-booking_user}
+      BOOKING_DB_PASSWORD: ${BOOKING_DB_PASSWORD:-booking_pass}
+      AI_DB_NAME: ai_db
+      AI_DB_USER: ${AI_DB_USER:-ai_user}
+      AI_DB_PASSWORD: ${AI_DB_PASSWORD:-ai_pass}
     ports:
       # Host port 5433: a native Windows PostgreSQL may already own 5432.
       - "${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/00-create-databases.sh:/docker-entrypoint-initdb.d/00-create-databases.sh:ro
+      - ./db/init.sql:/opt/smarttrip/booking-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # Over TCP on purpose: during first-start initialisation the server only listens on the
+      # Unix socket, so this turns healthy only once both databases are fully created.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d postgres"]
       interval: 5s
       timeout: 5s
-      retries: 10
-      start_period: 10s
+      retries: 12
+      start_period: 15s
     networks:
       - smarttrip
 
@@ -33,7 +68,7 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-smarttrip}
     ports:
       - "5672:5672"   # AMQP
-      - "15672:15672" # Management UI
+      - "15672:15672" # Management UI: http://localhost:15672
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -47,7 +82,7 @@ services:
 
   # Optional vector database, started only with the "qdrant" profile:
   #   VECTOR_STORE=qdrant docker compose --profile qdrant up -d
-  # The default VECTOR_STORE=pgvector keeps RAG vectors in PostgreSQL instead.
+  # The default VECTOR_STORE=pgvector keeps RAG vectors in ai_db instead.
   qdrant:
     image: qdrant/qdrant:v1.20.4
     container_name: smarttrip-qdrant
@@ -68,22 +103,24 @@ services:
     networks:
       - smarttrip
 
+  # ---------------------------------------------------------------------------
+  # Core service (Spring Boot): hotels, wallets, bookings -> booking_db
+  # Healthcheck: /actuator/health/readiness (DB + RabbitMQ), defined in its Dockerfile.
+  # ---------------------------------------------------------------------------
   booking-service:
     build: ./booking-service
     container_name: smarttrip-booking-service
     restart: unless-stopped
     environment:
+      <<: *rabbitmq-env
       DB_HOST: postgres
       DB_PORT: 5432
-      POSTGRES_DB: ${POSTGRES_DB:-smarttrip}
-      POSTGRES_USER: ${POSTGRES_USER:-smarttrip}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smarttrip}
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_USER: ${RABBITMQ_USER:-smarttrip}
-      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-smarttrip}
+      DB_NAME: booking_db
+      DB_USER: ${BOOKING_DB_USER:-booking_user}
+      DB_PASSWORD: ${BOOKING_DB_PASSWORD:-booking_pass}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost,http://localhost:4200}
     ports:
-      - "${BOOKING_SERVICE_HOST_PORT:-8080}:8080"
+      - "${BOOKING_SERVICE_HOST_PORT:-8080}:8080" # direct access: Swagger UI, requests.http
     depends_on:
       postgres:
         condition: service_healthy
@@ -92,32 +129,35 @@ services:
     networks:
       - smarttrip
 
+  # ---------------------------------------------------------------------------
+  # AI service (NestJS): RAG, streaming chat, itinerary, briefing worker -> ai_db
+  # Healthcheck: /api/ai/health (DB, vector store, RabbitMQ), defined in its Dockerfile.
+  # ---------------------------------------------------------------------------
   ai-service:
     build: ./ai-service
     container_name: smarttrip-ai-service
     restart: unless-stopped
     environment:
+      <<: *rabbitmq-env
       PORT: 3000
       LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
       # Empty key => FallbackMockProvider (offline demo mode).
-      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
+      # GOOGLE_GENERATIVE_AI_API_KEY in .env is still accepted as a legacy name.
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-${GOOGLE_GENERATIVE_AI_API_KEY:-}}
       GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.5-flash}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
       DB_HOST: postgres
       DB_PORT: 5432
-      POSTGRES_DB: ${POSTGRES_DB:-smarttrip}
-      POSTGRES_USER: ${POSTGRES_USER:-smarttrip}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smarttrip}
-      RABBITMQ_HOST: rabbitmq
-      RABBITMQ_PORT: 5672
-      RABBITMQ_USER: ${RABBITMQ_USER:-smarttrip}
-      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-smarttrip}
-      # Vector store strategy: pgvector (default, PostgreSQL) | qdrant (needs --profile qdrant)
+      DB_NAME: ai_db
+      DB_USER: ${AI_DB_USER:-ai_user}
+      DB_PASSWORD: ${AI_DB_PASSWORD:-ai_pass}
+      # Vector store strategy: pgvector (default, ai_db) | qdrant (needs --profile qdrant)
       VECTOR_STORE: ${VECTOR_STORE:-pgvector}
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: ${QDRANT_COLLECTION:-policy_chunks}
+      # Direct service-to-service call on the internal network (not through the gateway).
       BOOKING_SERVICE_URL: http://booking-service:8080
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:4200}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost,http://localhost:4200}
     ports:
       - "${AI_SERVICE_HOST_PORT:-3000}:3000"
     depends_on:
@@ -133,6 +173,7 @@ services:
     networks:
       - smarttrip
 
+  # Angular 22 static build served by nginx (healthcheck /healthz in its Dockerfile).
   frontend:
     build: ./frontend
     container_name: smarttrip-frontend
@@ -143,14 +184,21 @@ services:
     networks:
       - smarttrip
 
+  # ---------------------------------------------------------------------------
+  # API Gateway (Nginx): the single public entry point
+  #   /api/ai/*   -> ai-service:3000      (streaming: proxy_buffering off)
+  #   /api/core/* -> booking-service:8080
+  #   /           -> frontend:80
+  # ---------------------------------------------------------------------------
   gateway:
-    image: nginx:alpine
+    image: nginx:1.29-alpine
     container_name: smarttrip-gateway
     restart: unless-stopped
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "${GATEWAY_PORT:-8000}:80"
+      # Port 80 taken (IIS, Skype, another server)? Set GATEWAY_PORT=8000 in .env.
+      - "${GATEWAY_PORT:-80}:80"
     depends_on:
       frontend:
         condition: service_healthy
@@ -159,7 +207,7 @@ services:
       ai-service:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/gateway/health >/dev/null || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5

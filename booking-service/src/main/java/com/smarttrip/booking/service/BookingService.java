@@ -60,7 +60,8 @@ public class BookingService {
         Booking booking = bookingRepository.save(Booking.confirmed(wallet.getUserId(), hotel, request.nights(), totalCost));
 
         eventPublisher.publishEvent(new BookingConfirmedEvent(
-                UUID.randomUUID(), booking.getBookingRef(), hotel.getName(), hotel.getCity(), booking.getNights()));
+                UUID.randomUUID(), booking.getBookingRef(), hotel.getName(), hotel.getCity(), booking.getNights(),
+                hotel.getStars(), hotel.isFreeCancellation(), totalCost, wallet.getFullName(), booking.getCreatedAt()));
 
         log.info("Booking {} confirmed: user={} hotel={} nights={} total={} TND remaining={} TND",
                 booking.getBookingRef(), wallet.getUserId(), hotel.getId(), booking.getNights(), totalCost, wallet.getBalance());
