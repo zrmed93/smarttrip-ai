@@ -1,6 +1,5 @@
 package com.smarttrip.booking.messaging;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import com.smarttrip.booking.event.BookingBriefedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
@@ -14,6 +13,8 @@ import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.util.Set;
@@ -35,19 +36,19 @@ public class BookingBriefedListener {
     static final int MAX_ATTEMPTS = 3;
 
     private final BookingBriefingService briefingService;
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
     private final Validator validator;
     private final long baseBackoffMs;
 
     @Autowired
-    public BookingBriefedListener(BookingBriefingService briefingService, ObjectMapper objectMapper, Validator validator) {
-        this(briefingService, objectMapper, validator, 200);
+    public BookingBriefedListener(BookingBriefingService briefingService, JsonMapper jsonMapper, Validator validator) {
+        this(briefingService, jsonMapper, validator, 200);
     }
 
-    BookingBriefedListener(BookingBriefingService briefingService, ObjectMapper objectMapper, Validator validator,
+    BookingBriefedListener(BookingBriefingService briefingService, JsonMapper jsonMapper, Validator validator,
                            long baseBackoffMs) {
         this.briefingService = briefingService;
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
         this.validator = validator;
         this.baseBackoffMs = baseBackoffMs;
     }
@@ -60,8 +61,8 @@ public class BookingBriefedListener {
 
         BookingBriefedEvent event;
         try {
-            event = objectMapper.readValue(message.getBody(), BookingBriefedEvent.class);
-        } catch (IOException ex) {
+            event = jsonMapper.readValue(message.getBody(), BookingBriefedEvent.class);
+        } catch (JacksonException ex) { // Jackson 3: unchecked, covers both bad syntax and type mismatches
             log.error("Malformed booking.briefed messageId={} requestId={}: {}; dead-lettering", messageId, requestId, ex.getMessage());
             channel.basicReject(tag, false);
             return;

@@ -1,6 +1,5 @@
 package com.smarttrip.booking.messaging;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import com.smarttrip.booking.event.BookingBriefedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
@@ -17,6 +16,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.dao.QueryTimeoutException;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -44,7 +44,7 @@ class BookingBriefedListenerTest {
     @BeforeEach
     void setUp() {
         Validator validator = VALIDATORS.getValidator();
-        listener = new BookingBriefedListener(briefingService, new ObjectMapper(), validator, 1);
+        listener = new BookingBriefedListener(briefingService, JsonMapper.builder().build(), validator, 1);
     }
 
     @AfterAll

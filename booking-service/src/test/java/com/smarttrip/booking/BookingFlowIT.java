@@ -1,7 +1,5 @@
 package com.smarttrip.booking;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.GetResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,19 +9,21 @@ import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.containers.RabbitMQContainer;
+import org.springframework.test.web.servlet.client.EntityExchangeResult;
+import org.springframework.test.web.servlet.client.RestTestClient;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.rabbitmq.RabbitMQContainer;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -40,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@AutoConfigureRestTestClient
 class BookingFlowIT {
 
     private static final String QUEUE = "smarttrip.booking.confirmed";
@@ -49,7 +50,7 @@ class BookingFlowIT {
 
     @Container
     @ServiceConnection
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(
             DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"))
             // Same schema + seed data as docker-compose: the real init.sql, not a test copy.
             .withCopyFileToContainer(MountableFile.forHostPath(initSql()), "/docker-entrypoint-initdb.d/01-init.sql");
@@ -58,11 +59,11 @@ class BookingFlowIT {
     @ServiceConnection
     static final RabbitMQContainer RABBIT = new RabbitMQContainer(DockerImageName.parse("rabbitmq:3-management-alpine"));
 
-    @Autowired private TestRestTemplate http;
+    @Autowired private RestTestClient http;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private RabbitTemplate rabbit;
     @Autowired private AmqpAdmin amqpAdmin;
-    @Autowired private ObjectMapper objectMapper;
+    @Autowired private JsonMapper jsonMapper;
 
     @BeforeEach
     void resetState() {
@@ -75,42 +76,39 @@ class BookingFlowIT {
 
     @Test
     void bookingDebitsWalletPersistsBookingAndPublishesEvent() throws Exception {
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("X-Request-Id", "req-it-42");
-        ResponseEntity<JsonNode> response = http.postForEntity("/api/core/bookings",
-                new HttpEntity<>(Map.of("userId", 1, "hotelId", 4, "nights", 3), headers), JsonNode.class);
+        EntityExchangeResult<JsonNode> response = postBooking(Map.of("userId", 1, "hotelId", 4, "nights", 3), "req-it-42");
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
-        String bookingRef = response.getBody().at("/booking/bookingRef").asText();
-        assertThat(response.getBody().at("/booking/totalCost").decimalValue()).isEqualByComparingTo("480.00");
-        assertThat(response.getBody().at("/remainingBalance").decimalValue()).isEqualByComparingTo("1020.00");
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED);
+        String bookingRef = response.getResponseBody().at("/booking/bookingRef").asString();
+        assertThat(response.getResponseBody().at("/booking/totalCost").decimalValue()).isEqualByComparingTo("480.00");
+        assertThat(response.getResponseBody().at("/remainingBalance").decimalValue()).isEqualByComparingTo("1020.00");
 
         // Wallet debited in Postgres
         assertThat(walletBalance()).isEqualByComparingTo("1020.00");
 
         // Booking visible through the API
-        JsonNode bookings = http.getForObject("/api/core/bookings/1", JsonNode.class);
+        JsonNode bookings = getJson("/api/core/bookings/1");
         assertThat(bookings).hasSize(1);
-        assertThat(bookings.get(0).get("bookingRef").asText()).isEqualTo(bookingRef);
+        assertThat(bookings.get(0).get("bookingRef").asString()).isEqualTo(bookingRef);
         assertThat(bookings.get(0).get("aiBriefingReady").asBoolean()).isFalse();
 
         // Exactly one BookingConfirmedEvent on the queue, plain JSON for the Node.js consumer
         Message message = rabbit.receive(QUEUE, 5_000);
         assertThat(message).as("booking.confirmed message").isNotNull();
-        JsonNode event = objectMapper.readTree(new String(message.getBody(), StandardCharsets.UTF_8));
-        assertThat(event.get("bookingRef").asText()).isEqualTo(bookingRef);
-        assertThat(event.get("hotelName").asText()).isEqualTo("Les Orangers Garden Hotel");
-        assertThat(event.get("city").asText()).isEqualTo("Hammamet");
+        JsonNode event = jsonMapper.readTree(new String(message.getBody(), StandardCharsets.UTF_8));
+        assertThat(event.get("bookingRef").asString()).isEqualTo(bookingRef);
+        assertThat(event.get("hotelName").asString()).isEqualTo("Les Orangers Garden Hotel");
+        assertThat(event.get("city").asString()).isEqualTo("Hammamet");
         assertThat(event.get("nights").asInt()).isEqualTo(3);
         // Additive fields: everything ai-service needs, so it never reads booking_db
         assertThat(event.get("stars").asInt()).isEqualTo(3);
         assertThat(event.get("freeCancellation").asBoolean()).isTrue();
         assertThat(event.get("totalCost").decimalValue()).isEqualByComparingTo("480.00");
-        assertThat(event.get("travellerName").asText()).isEqualTo("Ahmed Ben Ali");
-        assertThat(event.get("confirmedAt").asText()).isNotBlank();
-        assertThat(event.get("eventId").asText()).isNotBlank();
+        assertThat(event.get("travellerName").asString()).isEqualTo("Ahmed Ben Ali");
+        assertThat(event.get("confirmedAt").asString()).isNotBlank();
+        assertThat(event.get("eventId").asString()).isNotBlank();
 
-        assertThat(message.getMessageProperties().getMessageId()).isEqualTo(event.get("eventId").asText());
+        assertThat(message.getMessageProperties().getMessageId()).isEqualTo(event.get("eventId").asString());
         assertThat(message.getMessageProperties().getContentType()).isEqualTo("application/json");
         assertThat(message.getMessageProperties().getHeaders()).doesNotContainKey("__TypeId__");
         assertThat(message.getMessageProperties().getHeaders()).containsEntry("x-request-id", "req-it-42");
@@ -122,11 +120,10 @@ class BookingFlowIT {
     @Test
     void insufficientFundsRollsBackAndPublishesNothing() {
         // Djerba Lagoon Resort: 420 x 10 = 4200 > 1500
-        ResponseEntity<JsonNode> response = http.postForEntity("/api/core/bookings",
-                Map.of("userId", 1, "hotelId", 7, "nights", 10), JsonNode.class);
+        EntityExchangeResult<JsonNode> response = postBooking(Map.of("userId", 1, "hotelId", 7, "nights", 10), null);
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
-        assertThat(response.getBody().get("required").decimalValue()).isEqualByComparingTo("4200.00");
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.UNPROCESSABLE_CONTENT);
+        assertThat(response.getResponseBody().get("required").decimalValue()).isEqualByComparingTo("4200.00");
 
         assertThat(walletBalance()).isEqualByComparingTo("1500.00");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM bookings", Integer.class)).isZero();
@@ -134,18 +131,35 @@ class BookingFlowIT {
     }
 
     @Test
+    void concurrentBookingsOnOneWalletCannotDoubleSpend() throws Exception {
+        // 420 x 3 = 1260 each: either fits the 1500.00 balance alone, both together do not.
+        // The PESSIMISTIC_WRITE wallet lock (SELECT ... FOR [NO KEY] UPDATE) must serialise them.
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> { start.await(); return postBooking(Map.of("userId", 1, "hotelId", 7, "nights", 3), null); });
+            var b = pool.submit(() -> { start.await(); return postBooking(Map.of("userId", 1, "hotelId", 7, "nights", 3), null); });
+            start.countDown();
+
+            assertThat(List.of(a.get().getStatus(), b.get().getStatus()))
+                    .containsExactlyInAnyOrder(HttpStatus.CREATED, HttpStatus.UNPROCESSABLE_CONTENT);
+        }
+        assertThat(walletBalance()).isEqualByComparingTo("240.00");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM bookings", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
     void hotelSearchFiltersSeededHotelsByCityAndPrice() {
-        JsonNode hotels = http.getForObject("/api/core/hotels?city=hammamet&maxPrice=200", JsonNode.class);
+        JsonNode hotels = getJson("/api/core/hotels?city=hammamet&maxPrice=200");
 
         assertThat(hotels).hasSize(1);
-        assertThat(hotels.get(0).get("name").asText()).isEqualTo("Les Orangers Garden Hotel");
+        assertThat(hotels.get(0).get("name").asString()).isEqualTo("Les Orangers Garden Hotel");
 
-        assertThat(http.getForObject("/api/core/hotels", JsonNode.class)).hasSize(8);
+        assertThat(getJson("/api/core/hotels")).hasSize(8);
     }
 
     @Test
     void rejectedEventIsDeadLetteredToDlq() {
-        http.postForEntity("/api/core/bookings", Map.of("userId", 1, "hotelId", 2, "nights", 1), JsonNode.class);
+        postBooking(Map.of("userId", 1, "hotelId", 2, "nights", 1), null);
 
         // Simulate a consumer (ai-service) failing permanently: reject without requeue.
         rabbit.execute(channel -> {
@@ -162,9 +176,8 @@ class BookingFlowIT {
 
     @Test
     void bookingBriefedEventStoresBriefingExactlyOnce() throws Exception {
-        String bookingRef = http.postForEntity("/api/core/bookings",
-                        Map.of("userId", 1, "hotelId", 1, "nights", 1), JsonNode.class)
-                .getBody().at("/booking/bookingRef").asText();
+        String bookingRef = postBooking(Map.of("userId", 1, "hotelId", 1, "nights", 1), null)
+                .getResponseBody().at("/booking/bookingRef").asString();
 
         publishBriefed("""
                 {"eventId":"%s","bookingRef":"%s","briefing":"### Packing list\\n- Light jacket"}"""
@@ -180,7 +193,7 @@ class BookingFlowIT {
         assertThat(briefingOf(bookingRef)).isEqualTo("### Packing list\n- Light jacket");
         assertThat(rabbit.receive(DLQ, 500)).as("duplicate is not dead-lettered").isNull();
 
-        JsonNode bookings = http.getForObject("/api/core/bookings/1", JsonNode.class);
+        JsonNode bookings = getJson("/api/core/bookings/1");
         assertThat(bookings.get(0).get("aiBriefingReady").asBoolean()).isTrue();
     }
 
@@ -203,6 +216,22 @@ class BookingFlowIT {
         assertThat(new String(dead.getBody(), StandardCharsets.UTF_8)).contains("orphan");
     }
 
+    private EntityExchangeResult<JsonNode> postBooking(Map<String, Object> body, String requestId) {
+        return http.post().uri("/api/core/bookings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .headers(h -> {
+                    if (requestId != null) h.set("X-Request-Id", requestId);
+                })
+                .body(body)
+                .exchange()
+                .expectBody(JsonNode.class)
+                .returnResult();
+    }
+
+    private JsonNode getJson(String uri) {
+        return http.get().uri(uri).exchange().expectStatus().isOk().expectBody(JsonNode.class).returnResult().getResponseBody();
+    }
+
     private void publishBriefed(String json) {
         MessageProperties props = new MessageProperties();
         props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
@@ -215,7 +244,7 @@ class BookingFlowIT {
         return jdbc.queryForObject("SELECT ai_briefing FROM bookings WHERE booking_ref = ?::uuid", String.class, bookingRef);
     }
 
-    private int queueDepth(String queue) {
+    private long queueDepth(String queue) {
         var info = amqpAdmin.getQueueInfo(queue);
         return info == null ? 0 : info.getMessageCount();
     }

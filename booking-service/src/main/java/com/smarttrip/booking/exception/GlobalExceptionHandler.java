@@ -28,7 +28,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(InsufficientFundsException.class)
     public ProblemDetail handleInsufficientFunds(InsufficientFundsException ex) {
-        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_ENTITY, "Insufficient funds", ex.getMessage(), "insufficient-funds");
+        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_CONTENT, "Insufficient funds", ex.getMessage(), "insufficient-funds");
         pd.setProperty("balance", ex.getBalance());
         pd.setProperty("required", ex.getRequired());
         return pd;

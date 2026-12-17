@@ -6,7 +6,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Monorepo Layout:
 	•  /frontend: Angular 22 (latest @angular/cli@latest, Standalone components, Signals, Zoneless, Tailwind CSS)
 	• /ai-service: Node.js 22+, TypeScript, NestJS (@nestjs/core, @nestjs/common, @nestjs/platform-express; modular AiModule / DocumentsModule / RabbitMqModule, global prefix api/ai), Vercel AI SDK (ai), @ai-sdk/google (Gemini free tier), zod, pdf-parse, pg, amqplib, @qdrant/js-client-rest
-	• /booking-service: Java 17+, Spring Boot 3.x, Spring Web, Spring Data JPA, Spring AMQP (RabbitMQ), PostgreSQL Driver, Maven
+	• /booking-service: Java 21, Spring Boot 4.x (Jackson 3), Spring Web MVC, Spring Data JPA, Spring AMQP (RabbitMQ, spring-boot-starter-rabbitmq), PostgreSQL Driver, Maven
 	• /db: PostgreSQL 16, database-per-service on one server: 00-create-databases.sh creates booking_db (role booking_user) and ai_db (role ai_user, pgvector extension) with CONNECT revoked from PUBLIC, then loads init.sql (booking schema + seed) into booking_db as booking_user
 	• /k8s: Kubernetes manifests (kustomize; StatefulSets for postgres/rabbitmq, Deployments + probes, ingress-nginx replacing the gateway). Render with kubectl kustomize --load-restrictor LoadRestrictionsNone k8s (the postgres-init ConfigMap is generated from /db).
 	• /sample-docs: Corporate_Travel_Policy_2026.pdf, the demo policy for RAG

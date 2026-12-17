@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- Build stage ------------------------------------------------------------
-FROM maven:3.9-eclipse-temurin-17 AS build
+FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
 # Resolve dependencies in a separate layer so source edits don't re-download them.
@@ -13,7 +13,7 @@ RUN --mount=type=cache,target=/root/.m2 mvn -B clean package -DskipTests \
     && java -Djarmode=tools -jar target/booking-service.jar extract --layers --launcher --destination target/extracted
 
 # ---- Runtime stage ----------------------------------------------------------
-FROM eclipse-temurin:17-jre-alpine
+FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 
 RUN apk add --no-cache wget \

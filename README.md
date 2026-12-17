@@ -4,7 +4,7 @@
 
 ![SmartTrip AI Demo](./docs/demo.gif)
 
-**Angular 22** · **NestJS + Vercel AI SDK (Gemini)** · **Spring Boot 3 (Java 17)** · **RabbitMQ** · **PostgreSQL 16 + pgvector** · **Nginx API Gateway** · **Docker Compose / Kubernetes**
+**Angular 22** · **NestJS + Vercel AI SDK (Gemini)** · **Spring Boot 4 (Java 21)** · **RabbitMQ** · **PostgreSQL 16 + pgvector** · **Nginx API Gateway** · **Docker Compose / Kubernetes**
 
 ---
 
@@ -37,7 +37,7 @@
               │ /                              │ /api/ai/*                      │ /api/core/*
 ┌─────────────▼─────────────┐    ┌─────────────▼─────────────┐    ┌─────────────▼─────────────┐
 │ frontend  (nginx :80)     │    │ ai-service · NestJS :3000 │    │ booking-service :8080     │
-│ Angular static build      │    │ RAG over policy PDFs      │    │ Spring Boot 3 · JPA       │
+│ Angular static build      │    │ RAG over policy PDFs      │    │ Spring Boot 4 · JPA       │
 │                           │    │ streaming chat + 3 tools  │───►│ hotels·wallets·bookings   │
 │                           │    │ itinerary (Zod schema)    │REST│ ACID wallet debit         │
 │                           │    │ booking.confirmed worker  │    │ publish after commit      │
@@ -288,7 +288,7 @@ smarttrip-ai/
 ├── frontend/          Angular 22 — standalone components, Signals, zoneless, Tailwind CSS
 ├── ai-service/        NestJS — AiModule (chat, itinerary), DocumentsModule (RAG), RabbitMqModule
 │   └── src/{llm,vector-store,rabbitmq,booking-client,common,config}
-├── booking-service/   Spring Boot 3 — controller / service / repository / entity / dto / event / messaging
+├── booking-service/   Spring Boot 4 (Java 21) — controller / service / repository / entity / dto / event / messaging
 ├── gateway/           nginx.conf — API Gateway
 ├── db/                00-create-databases.sh (booking_db + ai_db, roles), init.sql (booking schema + seed)
 ├── k8s/               Kubernetes manifests (kustomize)

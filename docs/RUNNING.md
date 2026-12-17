@@ -15,7 +15,7 @@ At the end: [Using the app](#using-the-app), [Stopping and resetting](#stopping-
 |---|---|---|
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | recent, running | Option A and Option B |
 | [Git](https://git-scm.com/) | any | cloning the repo |
-| [Java JDK](https://adoptium.net/) | 17+ | Option B only (booking-service) |
+| [Java JDK](https://adoptium.net/) | 21+ | Option B only (booking-service) |
 | [Node.js](https://nodejs.org/) | 22.22+ or 24.15+ | Option B only (ai-service, frontend) |
 
 You don't need Maven installed; the project ships its own wrapper (`mvnw` / `mvnw.cmd`).
