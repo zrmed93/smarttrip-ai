@@ -110,6 +110,8 @@ Any message that is malformed, fails schema validation, or keeps failing after i
 | **Contract-first events** | Java `record` ⇄ Zod schema, changed in the same commit. New fields are additive and `.nullish()` on the consumer. | Producer and consumer can be deployed independently without breaking each other. |
 | **Resilient startup** | The AMQP connection runs in the background with backoff and auto-reconnect. Healthchecks report DB, vector store and broker status. | The HTTP API starts even if RabbitMQ is down. `depends_on: service_healthy` orders startup. |
 
+> 📚 Study guide covering every pattern above, the patterns not used yet (Outbox, Circuit Breaker, Saga, CQRS, Event Sourcing), a microservices glossary and a roadmap: **[docs/MICROSERVICES-PATTERNS.md](docs/MICROSERVICES-PATTERNS.md)**
+
 ---
 
 ## Quick start
