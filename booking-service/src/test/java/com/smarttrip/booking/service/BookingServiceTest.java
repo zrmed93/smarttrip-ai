@@ -8,6 +8,7 @@ import com.smarttrip.booking.entity.UserWallet;
 import com.smarttrip.booking.event.BookingConfirmedEvent;
 import com.smarttrip.booking.exception.InsufficientFundsException;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
+import com.smarttrip.booking.messaging.BookingEventPublisher;
 import com.smarttrip.booking.repository.BookingRepository;
 import com.smarttrip.booking.repository.HotelRepository;
 import com.smarttrip.booking.repository.UserWalletRepository;
@@ -18,7 +19,6 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
@@ -38,7 +38,7 @@ class BookingServiceTest {
     @Mock private BookingRepository bookingRepository;
     @Mock private HotelRepository hotelRepository;
     @Mock private UserWalletRepository walletRepository;
-    @Mock private ApplicationEventPublisher eventPublisher;
+    @Mock private BookingEventPublisher bookingEvents;
 
     @InjectMocks private BookingService bookingService;
 
@@ -53,7 +53,7 @@ class BookingServiceTest {
     }
 
     @Test
-    void createBookingDebitsWalletSavesBookingAndPublishesEvent() {
+    void createBookingDebitsWalletSavesBookingAndRecordsEvent() {
         when(hotelRepository.findById(4)).thenReturn(Optional.of(hotel));
         when(walletRepository.findByIdForUpdate(1)).thenReturn(Optional.of(wallet));
         when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -69,7 +69,7 @@ class BookingServiceTest {
         assertThat(result.booking().aiBriefingReady()).isFalse();
 
         ArgumentCaptor<BookingConfirmedEvent> event = ArgumentCaptor.forClass(BookingConfirmedEvent.class);
-        verify(eventPublisher).publishEvent(event.capture());
+        verify(bookingEvents).bookingConfirmed(event.capture());
         assertThat(event.getValue().eventId()).isNotNull();
         assertThat(event.getValue().bookingRef()).isEqualTo(result.booking().bookingRef());
         assertThat(event.getValue().hotelName()).isEqualTo("Les Orangers Garden Hotel");
@@ -83,7 +83,7 @@ class BookingServiceTest {
     }
 
     @Test
-    void createBookingWithInsufficientFundsSavesAndPublishesNothing() {
+    void createBookingWithInsufficientFundsSavesAndRecordsNothing() {
         when(hotelRepository.findById(4)).thenReturn(Optional.of(hotel));
         when(walletRepository.findByIdForUpdate(1)).thenReturn(Optional.of(wallet));
 
@@ -93,7 +93,7 @@ class BookingServiceTest {
 
         assertThat(wallet.getBalance()).isEqualByComparingTo("1500.00");
         verify(bookingRepository, never()).save(any());
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(bookingEvents);
     }
 
     @Test
@@ -105,7 +105,7 @@ class BookingServiceTest {
                 .hasMessageContaining("Hotel");
 
         verify(walletRepository, never()).findByIdForUpdate(any());
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(bookingEvents);
     }
 
     @Test
@@ -118,7 +118,7 @@ class BookingServiceTest {
                 .hasMessageContaining("Wallet");
 
         verify(bookingRepository, never()).save(any());
-        verifyNoInteractions(eventPublisher);
+        verifyNoInteractions(bookingEvents);
     }
 
     @Test

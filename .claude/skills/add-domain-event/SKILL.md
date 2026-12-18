@@ -10,7 +10,7 @@ Follow section 6 ("Microservices Conventions") of CLAUDE.md. Two reference imple
 - Node -> Java: `booking.briefed` (ai-service `src/rabbitmq/booking-events.publisher.ts` publishes through `AmqpConnection.publish()` with publisher confirms; booking-service `messaging/BookingBriefedListener.java` consumes with manual acks, Bean Validation and a 3-attempt backoff; `service/BookingBriefingService.java` holds the idempotent write)
 
 Reference files:
-- booking-service: `event/BookingConfirmedEvent.java`, `messaging/BookingEventPublisher.java`, `config/RabbitMqConfig.java`, `config/MessagingProperties.java`, `src/main/resources/application.yml` (`smarttrip.messaging.*`)
+- booking-service: `event/BookingConfirmedEvent.java`, `messaging/BookingEventPublisher.java` (event -> outbox), `messaging/OutboxWriter.java`, `messaging/OutboxRelay.java`, `config/RabbitMqConfig.java`, `config/MessagingProperties.java`, `src/main/resources/application.yml` (`smarttrip.messaging.*`)
 - ai-service: `src/rabbitmq/amqp-connection.service.ts` (shared connection, reconnect, `assertEventQueue`, confirm-channel `publish`), `src/rabbitmq/booking-confirmed.consumer.ts`, `src/rabbitmq/briefing.service.ts` (zod schema + idempotent handler), `src/rabbitmq/processed-events.store.ts` (eventId inbox in ai_db), `src/rabbitmq/rabbitmq.module.ts`, `src/config/app-config.ts` (`EventRoute` per event)
 - tests: booking-service `BookingFlowIT`, `messaging/BookingBriefedListenerTest`; ai-service `src/rabbitmq/booking-confirmed.consumer.spec.ts` (`npm test`)
 
@@ -29,8 +29,8 @@ If any of these are unclear, ask the user.
 1. Add a `record` in `event/` with `UUID eventId` plus the payload fields. Javadoc: exchange, routing key, idempotency key.
 2. Add the queue and routing-key names to `MessagingProperties` and to `application.yml` under `smarttrip.messaging`.
 3. In `RabbitMqConfig`, declare the durable queue with `deadLetterExchange(smarttrip.dlx)` and `deadLetterRoutingKey(<key>.dead)`, bind it to `smarttrip.events`, and bind the DLQ to `smarttrip.dlx` with `<key>.dead`. Update the topology comment.
-4. Publish from the `@Transactional` service method with `ApplicationEventPublisher.publishEvent(...)`. The actual AMQP send happens in a `@TransactionalEventListener(phase = AFTER_COMMIT)` method in `messaging/`, which sets messageId = eventId, PERSISTENT, header `eventType`, removes `__TypeId__`, and uses `CorrelationData(eventId)`.
-5. Never publish to RabbitMQ directly inside the transaction.
+4. Record the event from the `@Transactional` service method through the Transactional Outbox. Add a method to `BookingEventPublisher` (or a sibling `<Aggregate>EventPublisher`) that calls `OutboxWriter.append(eventId, "<Aggregate><PastTenseVerb>", routingKey, businessRef, event)`. The row commits or rolls back with the business change. `OutboxRelay` publishes it unchanged, with messageId = eventId, PERSISTENT, header `eventType`, `x-request-id`, no `__TypeId__`, confirms and `mandatory=true`. The relay needs no per-event code.
+5. Never call `RabbitTemplate` from business code, and never use `@TransactionalEventListener(AFTER_COMMIT)` publishing: that loses the event if the broker is down.
 
 ## 2. ai-service (consumer)
 
@@ -44,7 +44,7 @@ If any of these are unclear, ask the user.
 ## 3. Tests (required)
 
 - booking-service unit test: the service publishes exactly one event with the correct fields, and none on rollback or validation failure.
-- booking-service IT (Testcontainers): the message arrives on the queue with messageId = eventId.
+- booking-service IT (Testcontainers): the message arrives on the queue with messageId = eventId (the relay is asynchronous: wait for it), and the outbox row is marked published.
 - ai-service: happy path; duplicate delivery returns the "already" outcome with no second side effect; an invalid payload is nacked without requeue.
 
 ## 4. Verify and document

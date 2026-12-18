@@ -1,10 +1,12 @@
 package com.smarttrip.booking;
 
 import com.rabbitmq.client.GetResponse;
+import com.smarttrip.booking.messaging.BookingEventPublisher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageDeliveryMode;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,7 +17,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.client.EntityExchangeResult;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.client.RestTestClient;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -31,15 +35,25 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 
 /**
- * End-to-end: real HTTP -> Spring -> real Postgres (pgvector, seeded by /db/init.sql) -> real RabbitMQ.
- * Needs Docker running. Run with: mvnw verify   (or the VS Code Testing panel).
+ * End-to-end: real HTTP -> Spring -> real Postgres (pgvector, seeded by /db/init.sql) -> outbox relay
+ * -> real RabbitMQ. Needs Docker running. Run with: mvnw verify   (or the VS Code Testing panel).
+ * The relay polls fast here so the asynchronous delivery stays quick to assert.
  */
 @Testcontainers
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "smarttrip.outbox.poll-interval=100ms",
+        "smarttrip.outbox.initial-backoff=200ms",
+        "smarttrip.outbox.max-backoff=1s",
+        // Testcontainers stops Postgres before the cached context closes: a relay run caught in between
+        // would otherwise block JVM exit for Hikari's default 30 s connection timeout (value in ms).
+        "spring.datasource.hikari.connection-timeout=2000"})
 @AutoConfigureRestTestClient
 class BookingFlowIT {
 
@@ -64,10 +78,12 @@ class BookingFlowIT {
     @Autowired private RabbitTemplate rabbit;
     @Autowired private AmqpAdmin amqpAdmin;
     @Autowired private JsonMapper jsonMapper;
+    @MockitoSpyBean private BookingEventPublisher bookingEvents; // real behaviour unless a test stubs it
 
     @BeforeEach
     void resetState() {
-        jdbc.update("TRUNCATE bookings RESTART IDENTITY");
+        // Outbox first: TRUNCATE waits for an in-flight relay batch, whose messages the purges below then remove.
+        jdbc.update("TRUNCATE bookings, outbox_events RESTART IDENTITY");
         jdbc.update("UPDATE user_wallets SET balance = 1500.00 WHERE user_id = 1");
         amqpAdmin.purgeQueue(QUEUE, false); // also triggers topology declaration on first use
         amqpAdmin.purgeQueue(DLQ, false);
@@ -113,8 +129,85 @@ class BookingFlowIT {
         assertThat(message.getMessageProperties().getHeaders()).doesNotContainKey("__TypeId__");
         assertThat(message.getMessageProperties().getHeaders()).containsEntry("x-request-id", "req-it-42");
         assertThat(message.getMessageProperties().getHeaders()).containsEntry("eventType", "BookingConfirmed");
+        assertThat(message.getMessageProperties().getReceivedDeliveryMode()).isEqualTo(MessageDeliveryMode.PERSISTENT);
+
+        // The outbox row behind it: same eventId, marked published after the publisher confirm.
+        awaitTrue(() -> outboxRow(bookingRef).get("published_at") != null);
+        Map<String, Object> row = outboxRow(bookingRef);
+        assertThat(row.get("event_id").toString()).isEqualTo(event.get("eventId").asString());
+        assertThat(row).containsEntry("event_type", "BookingConfirmed").containsEntry("routing_key", "booking.confirmed")
+                .containsEntry("attempts", 0);
 
         assertThat(rabbit.receive(QUEUE, 500)).as("no duplicate event").isNull();
+    }
+
+    @Test
+    void bookingWhileRabbitMqIsDownIsDeliveredOnceTheBrokerIsBack() throws Exception {
+        stopBroker();
+        String bookingRef;
+        try {
+            // The booking does not depend on the broker: 201, wallet debited, event parked in the outbox.
+            EntityExchangeResult<JsonNode> response = postBooking(Map.of("userId", 1, "hotelId", 2, "nights", 2), "req-outage-1");
+            assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED);
+            bookingRef = response.getResponseBody().at("/booking/bookingRef").asString();
+            assertThat(walletBalance()).isEqualByComparingTo("1210.00");
+
+            // The relay keeps trying and records why it failed; the row stays pending.
+            awaitTrue(() -> ((Number) outboxRow(bookingRef).get("attempts")).intValue() >= 2);
+            Map<String, Object> pending = outboxRow(bookingRef);
+            assertThat(pending.get("published_at")).isNull();
+            assertThat((String) pending.get("last_error")).isNotBlank();
+
+            // The backlog is visible in /actuator/health (503 overall here: the rabbit component is DOWN).
+            JsonNode outboxHealth = getJsonAnyStatus("/actuator/health").at("/components/outbox");
+            assertThat(outboxHealth.at("/status").asString()).isEqualTo("UP");
+            assertThat(outboxHealth.at("/details/pending").asLong()).isEqualTo(1);
+            assertThat(outboxHealth.at("/details/oldestPendingAgeSeconds").asLong()).isGreaterThanOrEqualTo(0);
+        } finally {
+            startBroker();
+        }
+
+        // Broker back: the same event is delivered, with the contract headers, and the row is marked published.
+        Message message = rabbit.receive(QUEUE, 30_000);
+        assertThat(message).as("booking.confirmed delivered after the outage").isNotNull();
+        JsonNode event = jsonMapper.readTree(new String(message.getBody(), StandardCharsets.UTF_8));
+        assertThat(event.get("bookingRef").asString()).isEqualTo(bookingRef);
+        assertThat(event.get("totalCost").decimalValue()).isEqualByComparingTo("290.00");
+
+        Map<String, Object> row = outboxRow(bookingRef);
+        MessageProperties props = message.getMessageProperties();
+        assertThat(props.getMessageId()).isEqualTo(row.get("event_id").toString()).isEqualTo(event.get("eventId").asString());
+        assertThat(props.getContentType()).isEqualTo("application/json");
+        assertThat(props.getReceivedDeliveryMode()).isEqualTo(MessageDeliveryMode.PERSISTENT);
+        assertThat(props.getHeaders())
+                .containsEntry("eventType", "BookingConfirmed")
+                .containsEntry("x-request-id", "req-outage-1")
+                .doesNotContainKey("__TypeId__");
+
+        awaitTrue(() -> outboxRow(bookingRef).get("published_at") != null);
+        assertThat(rabbit.receive(QUEUE, 1_000)).as("delivered exactly once after recovery").isNull();
+        assertThat(getJson("/actuator/health").at("/components/outbox/details/pending").asLong()).isZero();
+    }
+
+    @Test
+    void failureAfterTheOutboxInsertRollsBackTheEventWithTheBooking() throws Exception {
+        // Fail the booking transaction AFTER its outbox row has been inserted.
+        AtomicInteger outboxRowsInsideTransaction = new AtomicInteger(-1);
+        doAnswer(inv -> {
+            inv.callRealMethod();
+            // Same thread, same transaction: JdbcTemplate sees the uncommitted INSERT.
+            outboxRowsInsideTransaction.set(jdbc.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
+            throw new IllegalStateException("simulated failure after the outbox insert");
+        }).when(bookingEvents).bookingConfirmed(any());
+
+        EntityExchangeResult<JsonNode> response = postBooking(Map.of("userId", 1, "hotelId", 4, "nights", 1), null);
+
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(outboxRowsInsideTransaction.get()).as("row was written inside the transaction").isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events", Integer.class)).as("rolled back").isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM bookings", Integer.class)).isZero();
+        assertThat(walletBalance()).isEqualByComparingTo("1500.00");
+        assertThat(rabbit.receive(QUEUE, 1_000)).as("no event for a rolled-back booking").isNull();
     }
 
     @Test
@@ -127,6 +220,7 @@ class BookingFlowIT {
 
         assertThat(walletBalance()).isEqualByComparingTo("1500.00");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM bookings", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events", Integer.class)).isZero();
         assertThat(rabbit.receive(QUEUE, 1_000)).as("no event for a rolled-back booking").isNull();
     }
 
@@ -145,6 +239,7 @@ class BookingFlowIT {
         }
         assertThat(walletBalance()).isEqualByComparingTo("240.00");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM bookings", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events", Integer.class)).isEqualTo(1);
     }
 
     @Test
@@ -158,8 +253,9 @@ class BookingFlowIT {
     }
 
     @Test
-    void rejectedEventIsDeadLetteredToDlq() {
+    void rejectedEventIsDeadLetteredToDlq() throws Exception {
         postBooking(Map.of("userId", 1, "hotelId", 2, "nights", 1), null);
+        awaitTrue(() -> queueDepth(QUEUE) == 1); // the relay publishes asynchronously
 
         // Simulate a consumer (ai-service) failing permanently: reject without requeue.
         rabbit.execute(channel -> {
@@ -230,6 +326,29 @@ class BookingFlowIT {
 
     private JsonNode getJson(String uri) {
         return http.get().uri(uri).exchange().expectStatus().isOk().expectBody(JsonNode.class).returnResult().getResponseBody();
+    }
+
+    private JsonNode getJsonAnyStatus(String uri) {
+        return http.get().uri(uri).exchange().expectBody(JsonNode.class).returnResult().getResponseBody();
+    }
+
+    private Map<String, Object> outboxRow(String bookingRef) {
+        return jdbc.queryForMap("SELECT * FROM outbox_events WHERE aggregate_ref = ?", bookingRef);
+    }
+
+    /** Stops the RabbitMQ application inside the container (the port mapping stays the same for the restart). */
+    private static void stopBroker() throws Exception {
+        rabbitmqctl("stop_app");
+    }
+
+    private static void startBroker() throws Exception {
+        rabbitmqctl("start_app");
+        rabbitmqctl("await_startup");
+    }
+
+    private static void rabbitmqctl(String command) throws Exception {
+        ExecResult result = RABBIT.execInContainer("rabbitmqctl", command);
+        assertThat(result.getExitCode()).as("rabbitmqctl %s: %s", command, result.getStderr()).isZero();
     }
 
     private void publishBriefed(String json) {

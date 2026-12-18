@@ -1,16 +1,18 @@
 package com.smarttrip.booking.config;
 
+import com.smarttrip.booking.entity.OutboxEvent;
 import com.smarttrip.booking.event.BookingConfirmedEvent;
 import com.smarttrip.booking.messaging.BookingEventPublisher;
+import com.smarttrip.booking.messaging.OutboxRelay;
+import com.smarttrip.booking.messaging.OutboxWriter;
+import com.smarttrip.booking.repository.OutboxEventRepository;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageDeliveryMode;
-import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.amqp.core.MessageProperties;
-import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.json.JsonTest;
@@ -18,21 +20,23 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Wire contract of booking.confirmed, as ai-service's zod schema (bookingConfirmedEventSchema) reads it.
- * Runs the production publish path without a broker: Spring Boot's auto-configured JSON mapper, the
- * RabbitMqConfig converter, then BookingEventPublisher's message post-processor. A framework or Jackson
- * upgrade that changes field names, number or date formats, or headers fails here.
+ * Runs the production publish path without a broker or database: BookingEventPublisher -> OutboxWriter
+ * (Spring Boot's auto-configured JSON mapper serialises the payload into the outbox row), then
+ * OutboxRelay.toMessage (the exact AMQP message the relay sends). A framework or Jackson upgrade that
+ * changes field names, number or date formats, or headers fails here. The JSONB round trip through
+ * Postgres is covered by BookingFlowIT.
  */
 @JsonTest
 class BookingConfirmedEventContractTest {
@@ -40,6 +44,9 @@ class BookingConfirmedEventContractTest {
     private static final MessagingProperties PROPS = new MessagingProperties("smarttrip.events",
             "smarttrip.booking.confirmed", "booking.confirmed", "smarttrip.dlx", "smarttrip.dlq",
             "booking.confirmed.dead", "smarttrip.booking.briefed", "booking.briefed", "booking.briefed.dead");
+
+    private static final OutboxProperties OUTBOX = new OutboxProperties(50, Duration.ofSeconds(1),
+            Duration.ofSeconds(5), Duration.ofSeconds(1), Duration.ofMinutes(5), Duration.ofDays(7), Duration.ofHours(1));
 
     private static final BookingConfirmedEvent EVENT = new BookingConfirmedEvent(
             UUID.fromString("11111111-1111-4111-8111-111111111111"),
@@ -98,16 +105,19 @@ class BookingConfirmedEventContractTest {
                  "confirmedAt":"2026-12-16T10:15:00"}""", json, JSONCompareMode.STRICT);
     }
 
-    /** What RabbitTemplate.convertAndSend would put on the wire: converter output, then the post-processor. */
+    /** What the relay would put on the wire for this event: outbox row written in the transaction, then toMessage. */
     private Message publish(BookingConfirmedEvent event) {
-        RabbitTemplate template = mock(RabbitTemplate.class);
-        new BookingEventPublisher(template, PROPS).onBookingConfirmed(event);
+        OutboxEventRepository repository = mock(OutboxEventRepository.class);
+        when(repository.save(any(OutboxEvent.class))).thenAnswer(inv -> inv.getArgument(0));
+        new BookingEventPublisher(new OutboxWriter(repository, jsonMapper), PROPS).bookingConfirmed(event);
 
-        ArgumentCaptor<MessagePostProcessor> postProcessor = ArgumentCaptor.forClass(MessagePostProcessor.class);
-        verify(template).convertAndSend(eq("smarttrip.events"), eq("booking.confirmed"), same(event),
-                postProcessor.capture(), any(CorrelationData.class));
+        ArgumentCaptor<OutboxEvent> row = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(repository).save(row.capture());
+        assertThat(row.getValue().getEventId()).isEqualTo(event.eventId());
+        assertThat(row.getValue().getEventType()).isEqualTo("BookingConfirmed");
+        assertThat(row.getValue().getRoutingKey()).isEqualTo("booking.confirmed");
+        assertThat(row.getValue().getAggregateRef()).isEqualTo(event.bookingRef().toString());
 
-        Message converted = new RabbitMqConfig().jsonMessageConverter(jsonMapper).toMessage(event, new MessageProperties());
-        return postProcessor.getValue().postProcessMessage(converted);
+        return new OutboxRelay(repository, mock(RabbitTemplate.class), PROPS, OUTBOX, jsonMapper).toMessage(row.getValue());
     }
 }

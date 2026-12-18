@@ -27,8 +27,17 @@ spring:
     password: ${RABBITMQ_PASSWORD:smarttrip}
     publisher-confirm-type: correlated
     publisher-returns: true
+    # Bound how long the outbox relay (which holds row locks) waits for an unreachable broker.
+    connection-timeout: 5s
     template:
       mandatory: true
+
+  sql:
+    init:
+      # db/init.sql only runs on an empty Postgres volume. Tables added later (outbox_events) are
+      # created here with idempotent DDL at every startup, so existing databases are upgraded too.
+      mode: always
+      schema-locations: classpath:db/outbox-schema.sql
 
 smarttrip:
   messaging:
@@ -42,6 +51,15 @@ smarttrip:
     booking-briefed-queue: smarttrip.booking.briefed
     booking-briefed-routing-key: booking.briefed
     booking-briefed-dead-letter-routing-key: booking.briefed.dead
+  # Transactional Outbox relay (OutboxRelay / OutboxScheduler). Durations: 500ms, 1s, 5m, 7d ...
+  outbox:
+    batch-size: ${OUTBOX_BATCH_SIZE:50}
+    poll-interval: ${OUTBOX_POLL_INTERVAL:1s}
+    confirm-timeout: ${OUTBOX_CONFIRM_TIMEOUT:5s}
+    initial-backoff: ${OUTBOX_INITIAL_BACKOFF:1s}
+    max-backoff: ${OUTBOX_MAX_BACKOFF:5m}
+    retention: ${OUTBOX_RETENTION:7d}
+    cleanup-interval: ${OUTBOX_CLEANUP_INTERVAL:1h}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:4200}
 
@@ -72,3 +90,6 @@ management:
     health:
       probes:
         enabled: true
+      # Shows db, rabbit and outbox (pending, oldestPendingAgeSeconds). /actuator is not routed by the
+      # gateway or the ingress, so this is only reachable inside the network.
+      show-details: always

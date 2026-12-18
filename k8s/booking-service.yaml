@@ -1,6 +1,6 @@
 # =============================================================================
 # booking-service (Spring Boot): hotels, wallets, bookings -> booking_db
-# Publishes booking.confirmed, consumes booking.briefed.
+# Publishes booking.confirmed (Transactional Outbox + polling relay), consumes booking.briefed.
 # Probes use Spring Boot Actuator's Kubernetes health groups.
 # =============================================================================
 apiVersion: v1
@@ -73,6 +73,22 @@ spec:
               valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_PASSWORD } }
             - name: CORS_ALLOWED_ORIGINS
               valueFrom: { configMapKeyRef: { name: smarttrip-config, key: CORS_ALLOWED_ORIGINS } }
+            # Outbox relay tuning. optional: an older configmap-secret.yaml without these keys falls back
+            # to the application.yml defaults. Replicas share the work via FOR UPDATE SKIP LOCKED.
+            - name: OUTBOX_BATCH_SIZE
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_BATCH_SIZE, optional: true } }
+            - name: OUTBOX_POLL_INTERVAL
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_POLL_INTERVAL, optional: true } }
+            - name: OUTBOX_CONFIRM_TIMEOUT
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_CONFIRM_TIMEOUT, optional: true } }
+            - name: OUTBOX_INITIAL_BACKOFF
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_INITIAL_BACKOFF, optional: true } }
+            - name: OUTBOX_MAX_BACKOFF
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_MAX_BACKOFF, optional: true } }
+            - name: OUTBOX_RETENTION
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_RETENTION, optional: true } }
+            - name: OUTBOX_CLEANUP_INTERVAL
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_CLEANUP_INTERVAL, optional: true } }
             - name: JAVA_OPTS
               value: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
             - name: SERVER_SHUTDOWN

@@ -25,7 +25,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Strategy Pattern (ai-service vector store): a VectorStore interface (VECTOR_STORE token) with PgVectorStore (default) and QdrantVectorStore, selected by VECTOR_STORE=pgvector|qdrant in VectorStoreModule. DocumentsService depends only on the interface. pgvector: atomic per-document replace in one SQL transaction; Qdrant: deterministic point ids (overwrite in place, then delete surplus chunks).
 • Repository & DTO Pattern (booking-service): Strictly separate JPA Entities (Hotel, UserWallet, Booking) from public REST Request/Response DTOs.
 • Event-Driven Choreography & Idempotency (booking-service -> RabbitMQ -> ai-service):
-	• When a booking is confirmed (POST /api/core/bookings), Spring Boot deducts the wallet balance inside a @Transactional block and publishes a BookingConfirmedEvent (with unique eventId) to RabbitMQ exchange smarttrip.events (routingKey = booking.confirmed).
+	• When a booking is confirmed (POST /api/core/bookings), Spring Boot deducts the wallet balance inside a @Transactional block and records a BookingConfirmedEvent (with unique eventId) in the Transactional Outbox (booking_db.outbox_events, same transaction); the outbox relay publishes it to RabbitMQ exchange smarttrip.events (routingKey = booking.confirmed).
 	• ai-service consumes booking.confirmed idempotently (eventId recorded in ai_db.processed_events), generates an AI packing & local travel briefing via Gemini from the event payload alone, and publishes BookingBriefedEvent (routingKey = booking.briefed, queue smarttrip.booking.briefed). booking-service consumes it and stores bookings.ai_briefing (UPDATE ... WHERE ai_briefing IS NULL). Failed messages go to the Dead Letter Queue (smarttrip.dlq).
 • Retry / Resilience Pattern (ai-service): Wrap HTTP tool calls to booking-service in a reusable fetchWithRetry helper (3 attempts, exponential backoff).
 
@@ -35,6 +35,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• VECTOR_STORE=pgvector (default): CREATE EXTENSION IF NOT EXISTS vector; document_chunks (id SERIAL PRIMARY KEY, filename TEXT, content TEXT, embedding vector(768)) with an HNSW cosine index.
 	• VECTOR_STORE=qdrant: collection policy_chunks, one 768-dim Cosine vector per chunk, payload { filename, chunkIndex, content }, payload indexes on filename and chunkIndex.
 • hotels (id SERIAL PRIMARY KEY, name TEXT, city TEXT, stars INT, price_per_night DECIMAL(10,2), free_cancellation BOOLEAN)
+• outbox_events (id BIGSERIAL PRIMARY KEY, event_id UUID UNIQUE, event_type, routing_key, aggregate_ref, payload JSONB, headers JSONB, created_at, published_at NULL, attempts, next_attempt_at, last_error; partial index on pending rows). init.sql runs only on an empty volume, so later booking_db tables must use idempotent DDL that booking-service also applies at startup (spring.sql.init, classpath:db/outbox-schema.sql, kept identical to init.sql by OutboxSchemaDriftTest).
 • user_wallets (user_id INT PRIMARY KEY, full_name TEXT, balance DECIMAL(10,2))
 • bookings (id SERIAL PRIMARY KEY, booking_ref UUID UNIQUE, user_id INT, hotel_id INT, nights INT, total_cost DECIMAL(10,2), status TEXT, ai_briefing TEXT, created_at TIMESTAMP DEFAULT NOW())
 • Seed 8 realistic Tunisian hotels (Tunis, Hammamet, Sousse, Djerba) with prices between 140 TND and 420 TND/night, and user_id = 1 with 1500.00 TND.
@@ -73,7 +74,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• Contracts evolve additively only: new fields optional/nullable on the consumer (zod .nullish()). A breaking change needs a new event type or routing key, not an in-place edit.
 	• The Java record and the zod schema are the two halves of one contract: change both in the same commit.
 • Reliability:
-	• Publish only after commit (@TransactionalEventListener(phase = AFTER_COMMIT)), with publisher confirms and mandatory=true. Known gap: an event can be lost if the broker is down at publish time; a Transactional Outbox is the accepted upgrade path if this must be guaranteed.
+	• booking-service never publishes from business code: events go through the Transactional Outbox. Insert the row with OutboxWriter.append (propagation MANDATORY) in the same @Transactional as the state change. OutboxRelay (polling, @Scheduled via OutboxScheduler; no CDC) claims due rows with SELECT … FOR UPDATE SKIP LOCKED, publishes them with the contract headers, publisher confirms and mandatory=true, then sets published_at only after an ack with no return. Nack, return or confirm timeout means attempts++, last_error, and exponential backoff (never given up). Old published rows are purged. Settings are under smarttrip.outbox.* (OUTBOX_* env vars). The backlog is shown in /actuator/health (components.outbox). Delivery is at-least-once with a stable eventId.
 	• Consumers are idempotent: state-based guards (e.g. UPDATE ... WHERE ai_briefing IS NULL) or eventId de-duplication. Redelivery must never double-apply a side effect.
 	• Manual ack after successful processing; malformed / schema-invalid / permanently failing messages -> nack(requeue=false) -> DLQ. Never requeue=true (poison-message loops).
 	• Transient failures retry in-process with exponential backoff (withRetry / fetchWithRetry, 3 attempts) before dead-lettering.
@@ -84,7 +85,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• Errors use RFC 7807 ProblemDetail in booking-service and a consistent { statusCode, message } shape in ai-service. Never leak stack traces.
 	• Money is DECIMAL / BigDecimal (never float/double), always in TND.
 • Observability:
-	• Log eventId and bookingRef on every publish/consume line. Propagate X-Request-Id from the gateway through services and into AMQP headers when present.
+	• Log eventId and bookingRef on every publish/consume line. Propagate X-Request-Id from the gateway through services and into AMQP headers when present (booking-service stores it in outbox_events.headers, because the relay runs off the request thread).
 	• Every service exposes a health endpoint used by docker-compose healthchecks; health reports dependency status (DB, RabbitMQ).
 • Configuration:
 	• 12-factor: all config via environment variables with sane local defaults. No secrets in the repo; keep .env.example in sync when adding a variable.

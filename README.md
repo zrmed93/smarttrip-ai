@@ -40,7 +40,7 @@
 │ Angular static build      │    │ RAG over policy PDFs      │    │ Spring Boot 4 · JPA       │
 │                           │    │ streaming chat + 3 tools  │───►│ hotels·wallets·bookings   │
 │                           │    │ itinerary (Zod schema)    │REST│ ACID wallet debit         │
-│                           │    │ booking.confirmed worker  │    │ publish after commit      │
+│                           │    │ booking.confirmed worker  │    │ outbox + polling relay    │
 │                           │    │ LLM: Gemini | Mock        │    │ booking.briefed consumer  │
 └───────────────────────────┘    └───────┬───────────┬───────┘    └───────┬───────────┬───────┘
                                          │           ▲                    │           ▲
@@ -58,7 +58,7 @@
                                  │ role: ai_user             │    │ role: booking_user        │
                                  │ document_chunks (768-d)   │    │ hotels · user_wallets     │
                                  │   + HNSW cosine index     │    │ bookings (+ ai_briefing)  │
-                                 │ processed_events (inbox)  │    │                           │
+                                 │ processed_events (inbox)  │    │ outbox_events             │
                                  └───────────────────────────┘    └───────────────────────────┘
                                  One server, two databases; CONNECT revoked from PUBLIC,
                                  so neither role can reach the other service's data.
@@ -78,10 +78,15 @@
     │────────────────────────►│ BEGIN                   │                              │
     │                         │  SELECT wallet FOR UPDATE                              │
     │                         │  debit, INSERT booking  │                              │
+    │                         │  INSERT outbox_events   │  (same transaction)          │
     │                         │ COMMIT                  │                              │
-    │                         │── AFTER_COMMIT ────────►│ booking.confirmed            │
-    │◄─── 201 + new balance ──│  (confirms, mandatory)  │─────────────────────────────►│ eventId in processed_events? ─► ack (dup)
-    │                         │                         │                              │ Gemini briefing (3x backoff)
+    │◄─── 201 + new balance ──│                         │                              │
+    │                         │ outbox relay (1s poll): │                              │
+    │                         │  SELECT … FOR UPDATE    │                              │
+    │                         │    SKIP LOCKED          │                              │
+    │                         │── publish ─────────────►│ booking.confirmed            │
+    │                         │◄─ confirm ──────────────│─────────────────────────────►│ eventId in processed_events? ─► ack (dup)
+    │                         │  SET published_at       │                              │ Gemini briefing (3x backoff)
     │                         │                         │◄──── booking.briefed ────────│ publish (confirms) → record eventId → ack
     │                         │◄────────────────────────│                              │
     │                         │ UPDATE bookings SET ai_briefing=…                      │
@@ -90,6 +95,8 @@
 ```
 
 Any message that is malformed, fails schema validation, or keeps failing after in-process retries is rejected with `requeue=false` and lands in **`smarttrip.dlq`**. Nothing is ever requeued in a loop.
+
+**If RabbitMQ is down** when a booking is made, the booking still succeeds (201, wallet debited). `booking.confirmed` waits in `booking_db.outbox_events`. The relay retries with exponential backoff (1 s doubling up to 5 min, recording `attempts` and `last_error`) and delivers the event once the broker is back. A row is marked published only after the broker's publisher confirm. A nack, an unroutable return (`mandatory=true`) or a confirm timeout counts as a failed attempt. Delivery is at-least-once with a stable `eventId`, so the idempotent consumer absorbs any re-send. The backlog (`pending`, `oldestPendingAgeSeconds`) is shown in `GET :8080/actuator/health` under `components.outbox`.
 
 ---
 
@@ -103,7 +110,7 @@ Any message that is malformed, fails schema validation, or keeps failing after i
 | **Event-Driven Choreography** | `booking.confirmed` (Java → Node) and `booking.briefed` (Node → Java) on topic exchange `smarttrip.events`. | Services stay decoupled in time and in code. A booking succeeds even when the AI or the LLM is down, and the briefing arrives later. |
 | **Idempotent consumers** | ai-service: `ai_db.processed_events` (eventId inbox). booking-service: `UPDATE … WHERE ai_briefing IS NULL`. | At-least-once delivery becomes effectively-once processing. A redelivery never calls the LLM twice and never overwrites a briefing. |
 | **Dead Letter Queue** | `x-dead-letter-exchange = smarttrip.dlx` → `smarttrip.dlq`, with manual acks and `requeue=false` on permanent failure. | Poison messages are isolated for inspection instead of blocking the queue or looping forever. |
-| **Publish after commit** | `@TransactionalEventListener(AFTER_COMMIT)`, publisher confirms, `mandatory=true`, persistent messages. | Consumers never see an event for a booking that was rolled back. The known gap and its upgrade path (Transactional Outbox) are documented below. |
+| **Transactional Outbox** | `booking.confirmed` is inserted into `outbox_events` in the same `@Transactional` as the wallet debit and the booking ([OutboxWriter](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxWriter.java)). A polling relay ([OutboxRelay](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxRelay.java)) claims rows with `FOR UPDATE SKIP LOCKED`, publishes with confirms and `mandatory=true`, then sets `published_at`. Failures back off exponentially, and a cleanup job deletes old published rows. | No dual write: an event exists if and only if its booking committed. It survives a RabbitMQ outage or a crash right after commit. Replicas share the relay without coordination. |
 | **Retry with Exponential Backoff** | `withRetry` / `fetchWithRetry` (3 attempts, jitter, per-attempt timeout, 4xx fail fast) in [ai-service/src/common/retry.ts](ai-service/src/common/retry.ts). The Java consumer retries DB errors the same way. | Transient network, LLM and DB failures heal in-process. Permanent ones fail fast and go to the DLQ. |
 | **API Gateway** | Nginx ([gateway/nginx.conf](gateway/nginx.conf)) in Compose; ingress-nginx ([k8s/ingress.yaml](k8s/ingress.yaml)) in Kubernetes. | One origin, so no CORS in production. Routing is centralised, `X-Request-Id` is propagated, and streaming is handled at the edge (`proxy_buffering off`). |
 | **Repository + DTO** | JPA entities (`Hotel`, `UserWallet`, `Booking`) never leave the service layer. Java records serve as request/response DTOs, with Bean Validation and RFC 7807 `ProblemDetail` errors. | The public API stays stable while the persistence model evolves. Inputs are validated at the boundary. |
@@ -134,11 +141,12 @@ When all containers report `healthy` (`docker compose ps`), open:
 | **http://localhost** | The app, through the API gateway |
 | http://localhost/api/core/swagger-ui.html | booking-service OpenAPI / Swagger UI |
 | http://localhost/api/ai/health | ai-service health: LLM provider, DB, vector store, RabbitMQ |
+| http://localhost:8080/actuator/health | booking-service health: DB, RabbitMQ, outbox backlog (`pending`, `oldestPendingAgeSeconds`) |
 | http://localhost:15672 | RabbitMQ management (`smarttrip` / `smarttrip`, or your `.env` values) |
 
 > **Port 80 already in use** (IIS, Skype, another web server)? Set `GATEWAY_PORT=8000` in `.env` and open http://localhost:8000.
 >
-> **Upgrading from an older checkout?** The databases are created on the first start of an empty volume. Run `docker compose down -v` once to recreate them as `booking_db` / `ai_db`.
+> **Upgrading from an older checkout?** The databases are created on the first start of an empty volume. Run `docker compose down -v` once to recreate them as `booking_db` / `ai_db`. The `outbox_events` table does not need this: booking-service creates it at startup with idempotent DDL ([outbox-schema.sql](booking-service/src/main/resources/db/outbox-schema.sql)) if an existing `booking_db` lacks it.
 
 Optional Qdrant vector store: `VECTOR_STORE=qdrant docker compose --profile qdrant up --build`.
 
@@ -194,7 +202,7 @@ All routes go through the gateway (`http://localhost`).
 | `GET` | `/api/ai/documents` | ai | Indexed documents and chunk counts |
 | `POST` | `/api/ai/chat` | ai | Streaming chat (AI SDK UI message stream) with 3 tools |
 | `POST` | `/api/ai/itinerary` | ai | `generateObject` + Zod: typed itinerary with budget and policy check |
-| `GET` | `/api/ai/health` · `/actuator/health` | both | Liveness, plus DB / broker / vector store status |
+| `GET` | `/api/ai/health` · `/actuator/health` | both | Liveness, plus DB / broker / vector store status, and booking-service's outbox backlog |
 
 ### Event contracts (`smarttrip.events`, topic)
 
@@ -203,7 +211,7 @@ All routes go through the gateway (`http://localhost`).
 | `booking.confirmed` | booking-service → ai-service | `smarttrip.booking.confirmed` (`booking.confirmed.dead`) | `eventId, bookingRef, hotelName, city, nights, stars?, freeCancellation?, totalCost?, travellerName?, confirmedAt?` | `ai_db.processed_events` (eventId) |
 | `booking.briefed` | ai-service → booking-service | `smarttrip.booking.briefed` (`booking.briefed.dead`) | `eventId, bookingRef, briefing, sourceEventId?` | `WHERE ai_briefing IS NULL` |
 
-Every message has `message-id = eventId`, an `eventType` header, persistent delivery mode, `application/json` content, no `__TypeId__`, and `x-request-id` when there is one.
+Every message has `message-id = eventId`, an `eventType` header, persistent delivery mode, `application/json` content, no `__TypeId__`, and `x-request-id` when there is one. booking-service's events go through the outbox: the JSON payload and `x-request-id` are stored with the row when the booking commits, and the relay sends them unchanged.
 
 ---
 
@@ -224,6 +232,10 @@ All configuration comes from environment variables (12-factor), with working def
 | `POSTGRES_ADMIN_USER` / `POSTGRES_ADMIN_PASSWORD` | `postgres` / `postgres` | Superuser, used only by the init script |
 | `RABBITMQ_USER` / `RABBITMQ_PASSWORD` | `smarttrip` / `smarttrip` | Broker credentials |
 | `GATEWAY_PORT` | `80` | Host port of the gateway |
+| `OUTBOX_POLL_INTERVAL` / `OUTBOX_BATCH_SIZE` | `1s` / `50` | Outbox relay: pause between runs, rows claimed per transaction |
+| `OUTBOX_CONFIRM_TIMEOUT` | `5s` | Wait for publisher confirms before counting a failed attempt |
+| `OUTBOX_INITIAL_BACKOFF` / `OUTBOX_MAX_BACKOFF` | `1s` / `5m` | Retry delay, doubled per failed attempt, capped (rows are never given up on) |
+| `OUTBOX_RETENTION` / `OUTBOX_CLEANUP_INTERVAL` | `7d` / `1h` | Published rows older than the retention are deleted |
 
 ---
 
@@ -241,7 +253,8 @@ cd frontend && npm ci && npm run build && npx ng test --watch=false
 ```
 
 Every event is covered for the **happy path**, **duplicate delivery** (idempotent, no second side effect) and **invalid payload** (dead-lettered).
-- `BookingFlowIT` drives real HTTP → Postgres → RabbitMQ, including `booking.briefed` stored exactly once and the DLQ routing.
+- `BookingFlowIT` drives real HTTP → Postgres → RabbitMQ, including `booking.briefed` stored exactly once and the DLQ routing. It also covers the outbox. A booking made while RabbitMQ is stopped returns 201 and leaves a pending row; when the broker restarts, the event is delivered with the right headers and the row is marked published. A transaction that fails after the outbox insert leaves no row.
+- `OutboxRelayTest` covers each publisher-confirm outcome (ack, nack, timeout, unroutable return, broker unreachable) and the backoff. `OutboxSchemaDriftTest` keeps `db/init.sql` and the startup DDL identical.
 - `booking-confirmed.consumer.spec.ts` covers the ai-service side.
 
 ---
@@ -300,7 +313,7 @@ smarttrip-ai/
 
 ## Trade-offs & next steps
 
-- **Event loss window.** booking-service publishes after commit with confirms. If the broker is unreachable at that moment, the event is logged but lost; the booking itself is safe. The upgrade path is a **Transactional Outbox**: write the event in the same transaction and relay it with a poller or CDC (Debezium).
+- **Outbox: polling, at-least-once.** The relay polls every second, so `booking.confirmed` can take up to about a second longer than a direct publish. It holds its row locks while it waits for confirms (`OUTBOX_CONFIRM_TIMEOUT`). A confirm lost after the broker stored the message means a re-send with the same `eventId`, which consumers de-duplicate. Ordering is per row, not global (a retried row can overtake), which is fine for one event per booking. CDC (Debezium on the WAL) would remove the polling but needs Kafka Connect, which is out of scope here.
 - **One Postgres server, two databases.** The services are isolated at the database and role level, which is enough to enforce ownership. In production each database would get its own instance.
 - **No authentication, by design.** A demo user (`userId = 1`) is pre-seeded. A real deployment would put OIDC at the gateway and propagate the user identity in a JWT.
 - **Observability.** `X-Request-Id` is propagated from the gateway through the services and into AMQP headers, and every event log line carries `eventId` and `bookingRef`. The next steps are OpenTelemetry traces and RED metrics.

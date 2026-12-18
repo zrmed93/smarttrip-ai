@@ -4,6 +4,8 @@
 -- docker compose / k8s: run by db/00-create-databases.sh into booking_db as
 -- booking_user, after the isolated databases and roles have been created.
 -- Testcontainers (BookingFlowIT) runs it directly into the test database.
+-- It runs ONCE, on an empty volume: later schema additions must be idempotent
+-- and also applied by booking-service at startup (see outbox_events below).
 --
 -- Database-per-service: ai-service owns ai_db (pgvector document_chunks,
 -- processed_events) and creates those tables itself at startup. It has no
@@ -52,6 +54,35 @@ CREATE TABLE IF NOT EXISTS bookings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookings_user_id ON bookings (user_id, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- Transactional Outbox. Kept IDENTICAL to
+-- booking-service/src/main/resources/db/outbox-schema.sql, which booking-service
+-- also applies at startup so databases created before this table get it too
+-- (this file only runs on an empty volume). OutboxSchemaDriftTest checks the copy.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id              BIGSERIAL   PRIMARY KEY,
+    event_id        UUID        NOT NULL UNIQUE,
+    event_type      TEXT        NOT NULL,
+    routing_key     TEXT        NOT NULL,
+    aggregate_ref   TEXT        NOT NULL,
+    payload         JSONB       NOT NULL,
+    headers         JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at    TIMESTAMPTZ,
+    attempts        INT         NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_error      TEXT
+);
+
+-- The relay only ever scans pending rows that are due: keep that index tiny.
+CREATE INDEX IF NOT EXISTS idx_outbox_events_pending
+    ON outbox_events (next_attempt_at, id) WHERE published_at IS NULL;
+
+-- Retention cleanup of published rows.
+CREATE INDEX IF NOT EXISTS idx_outbox_events_published_at
+    ON outbox_events (published_at) WHERE published_at IS NOT NULL;
 
 -- =============================================================================
 -- Seed data

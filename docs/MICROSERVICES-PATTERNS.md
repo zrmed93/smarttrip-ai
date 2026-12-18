@@ -84,7 +84,7 @@ This guide explains the microservices design patterns behind SmartTrip AI. For e
 
   | Event | Publisher | Consumer |
   |---|---|---|
-  | `booking.confirmed` | [BookingEventPublisher.java](../booking-service/src/main/java/com/smarttrip/booking/messaging/BookingEventPublisher.java) | [booking-confirmed.consumer.ts](../ai-service/src/rabbitmq/booking-confirmed.consumer.ts) |
+  | `booking.confirmed` | [BookingEventPublisher.java](../booking-service/src/main/java/com/smarttrip/booking/messaging/BookingEventPublisher.java) → outbox → [OutboxRelay.java](../booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxRelay.java) | [booking-confirmed.consumer.ts](../ai-service/src/rabbitmq/booking-confirmed.consumer.ts) |
   | `booking.briefed` | [booking-events.publisher.ts](../ai-service/src/rabbitmq/booking-events.publisher.ts) | [BookingBriefedListener.java](../booking-service/src/main/java/com/smarttrip/booking/messaging/BookingBriefedListener.java) |
 
 - **Rule of thumb:** the service that **owns the fact** publishes the event, and the service that **needs it** consumes it.
@@ -182,8 +182,8 @@ Producer ──publish──► RabbitMQ ──deliver──► Consumer
 ### 2.14 Publish After Commit
 
 - **What it means:** publish an event only after the database transaction has committed.
-- **In SmartTrip:** `@TransactionalEventListener(phase = AFTER_COMMIT)`. Consumers never see an event for a booking that was rolled back.
-- **Known gap:** if RabbitMQ is down at that moment, the event is **lost** (it's only logged). The fix is the Transactional Outbox.
+- **In SmartTrip (before):** `@TransactionalEventListener(phase = AFTER_COMMIT)`. Consumers never saw an event for a rolled-back booking, but if RabbitMQ was down at that moment the event was **lost** (only logged).
+- **Now:** replaced by the Transactional Outbox ([§3.1](#31-transactional-outbox)). The event row commits with the booking, and the relay publishes it after commit, however long the broker is down.
 
 ### 2.15 Health Checks, Resilient Startup & Correlation IDs
 
@@ -200,6 +200,8 @@ Producer ──publish──► RabbitMQ ──deliver──► Consumer
 ## 3. Patterns not used (yet)
 
 ### 3.1 Transactional Outbox
+
+> ✅ **Implemented in booking-service:** [OutboxWriter](../booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxWriter.java) inserts into `outbox_events` in the booking transaction. [OutboxRelay](../booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxRelay.java) polls with `FOR UPDATE SKIP LOCKED`, waits for publisher confirms, and retries with exponential backoff. The backlog appears in `/actuator/health`.
 
 - **Problem (dual write):** saving to PostgreSQL and publishing to RabbitMQ are two separate systems, and no single transaction covers both. A commit can succeed while the publish fails.
 - **Solution:** write the event into an `outbox` table **in the same transaction** as the business data. A background relay then publishes unpublished rows and marks them as sent.
@@ -395,7 +397,7 @@ SmartTrip uses Nginx in Docker Compose and Ingress in Kubernetes. A full API gat
 
 | Priority | Addition | Pattern | Why |
 |---|---|---|---|
-| 🔴 1 | Outbox table + polling relay in booking-service | **Transactional Outbox** | Closes the "event lost if RabbitMQ is down" gap |
+| ✅ 1 | Outbox table + polling relay in booking-service | **Transactional Outbox** | Done: closes the "event lost if RabbitMQ is down" gap |
 | 🔴 2 | Breakers around Gemini and booking-service calls in ai-service | **Circuit Breaker** | Fail fast during outages; the fallback already exists |
 | 🔴 3 | DLQ inspect/replay tooling + alert when depth > 0 | DLQ operations | Dead messages are currently noticed by no one |
 | 🟠 4 | `booking.cancelled` + wallet refund | Choreography + **compensation** | First saga step (use the `add-domain-event` skill) |
@@ -421,7 +423,7 @@ To connect the services through events on a topic exchange. Writing the AI brief
 The booking commits and the event waits in the durable queue. When ai-service comes back it processes the backlog, and idempotency prevents duplicates.
 
 **What if RabbitMQ is down during a booking?**
-The booking commits, but the event is lost (the known gap). The fix is a Transactional Outbox.
+The booking commits and so does its row in `outbox_events`. The relay keeps retrying with backoff, and publishes the event once the broker is back. The event is not lost.
 
 **How do you avoid processing a message twice?**
 Manual acks with at-least-once delivery, plus idempotent consumers: eventId de-duplication (`processed_events`) and a state guard (`WHERE ai_briefing IS NULL`).

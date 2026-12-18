@@ -8,12 +8,12 @@ import com.smarttrip.booking.entity.Hotel;
 import com.smarttrip.booking.entity.UserWallet;
 import com.smarttrip.booking.event.BookingConfirmedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
+import com.smarttrip.booking.messaging.BookingEventPublisher;
 import com.smarttrip.booking.repository.BookingRepository;
 import com.smarttrip.booking.repository.HotelRepository;
 import com.smarttrip.booking.repository.UserWalletRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,23 +29,24 @@ public class BookingService {
     private final BookingRepository bookingRepository;
     private final HotelRepository hotelRepository;
     private final UserWalletRepository walletRepository;
-    private final ApplicationEventPublisher eventPublisher;
+    private final BookingEventPublisher bookingEvents;
 
     public BookingService(BookingRepository bookingRepository,
                           HotelRepository hotelRepository,
                           UserWalletRepository walletRepository,
-                          ApplicationEventPublisher eventPublisher) {
+                          BookingEventPublisher bookingEvents) {
         this.bookingRepository = bookingRepository;
         this.hotelRepository = hotelRepository;
         this.walletRepository = walletRepository;
-        this.eventPublisher = eventPublisher;
+        this.bookingEvents = bookingEvents;
     }
 
     /**
      * Validate balance, debit the wallet and persist the booking atomically.
      * The wallet row is locked (SELECT ... FOR UPDATE) so concurrent bookings cannot overspend.
-     * BookingConfirmedEvent is handed to Spring's event bus here and sent to RabbitMQ after commit
-     * (see BookingEventPublisher); if anything throws, nothing is debited, saved or published.
+     * BookingConfirmedEvent is written to outbox_events in this same transaction (Transactional Outbox)
+     * and relayed to RabbitMQ by OutboxRelay after commit, even if the broker is down right now.
+     * If anything throws, nothing is debited, saved or recorded for publishing.
      */
     @Transactional
     public BookingConfirmationResponse createBooking(BookingRequest request) {
@@ -59,7 +60,7 @@ public class BookingService {
 
         Booking booking = bookingRepository.save(Booking.confirmed(wallet.getUserId(), hotel, request.nights(), totalCost));
 
-        eventPublisher.publishEvent(new BookingConfirmedEvent(
+        bookingEvents.bookingConfirmed(new BookingConfirmedEvent(
                 UUID.randomUUID(), booking.getBookingRef(), hotel.getName(), hotel.getCity(), booking.getNights(),
                 hotel.getStars(), hotel.isFreeCancellation(), totalCost, wallet.getFullName(), booking.getCreatedAt()));
 

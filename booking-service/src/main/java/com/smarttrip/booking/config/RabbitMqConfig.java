@@ -88,7 +88,7 @@ public class RabbitMqConfig {
     @Bean
     MessageConverter jsonMessageConverter(JsonMapper jsonMapper) {
         // Jackson 3 with Spring Boot's mapper: ISO-8601 dates, the same JSON as the zod schemas expect.
-        // The converter still writes a __TypeId__ header; BookingEventPublisher strips it (consumer is Node.js).
+        // Outbound events do not go through it: OutboxRelay sends the JSON stored in outbox_events as-is.
         JacksonJsonMessageConverter converter = new JacksonJsonMessageConverter(jsonMapper);
         converter.setCreateMessageIds(false);
         return converter;
