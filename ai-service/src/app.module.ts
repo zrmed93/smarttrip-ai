@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AiModule } from './ai/ai.module.js';
+import { ResilienceModule } from './common/circuit-breaker.registry.js';
 import { ConfigModule } from './config/config.module.js';
 import { DatabaseModule } from './database/database.module.js';
 import { DocumentsModule } from './documents/documents.module.js';
@@ -12,6 +13,7 @@ import { VectorStoreModule } from './vector-store/vector-store.module.js';
   imports: [
     // Global infrastructure
     ConfigModule,
+    ResilienceModule, // one circuit breaker per dependency (gemini, booking-service), reported by /health
     DatabaseModule, // PostgreSQL ai_db: processed_events, and document_chunks when VECTOR_STORE=pgvector
     VectorStoreModule, // VectorStore strategy: pgvector (default) | qdrant
     LlmModule,

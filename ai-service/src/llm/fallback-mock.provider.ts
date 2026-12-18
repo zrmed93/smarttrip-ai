@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { createUIMessageStream, generateId, type ModelMessage, type ToolSet, type UIMessageChunk } from 'ai';
-import { normalize } from './gemini.provider.js';
+import { normalize } from './vector-math.js';
 import type {
   ChatStreamRequest,
   EmbeddingPurpose,
@@ -10,7 +10,8 @@ import type {
 } from './llm-provider.strategy.js';
 
 /**
- * Offline strategy used when no Gemini API key is configured (or LLM_PROVIDER=mock).
+ * Offline strategy used when no Gemini API key is configured (or LLM_PROVIDER=mock). GeminiProvider
+ * also delegates chat to an instance of it while the Gemini circuit breaker is OPEN.
  * It keeps every endpoint working end-to-end for demos and tests:
  *  - chat: keyword routing to the real tools (booking-service / pgvector), streamed as UI chunks
  *  - structured output: returns the deterministic fallback computed by business logic
@@ -20,7 +21,11 @@ export class FallbackMockProvider implements LLMProviderStrategy {
   private readonly logger = new Logger(FallbackMockProvider.name);
   readonly name = 'mock';
 
-  constructor(private readonly dimensions: number) {}
+  constructor(
+    private readonly dimensions: number,
+    /** First line of every offline chat answer: says why the assistant is offline. */
+    private readonly offlineNotice = 'Offline demo mode (no Gemini API key configured).',
+  ) {}
 
   streamChat({ messages, tools }: ChatStreamRequest): ReadableStream<UIMessageChunk> {
     const question = lastUserText(messages);
@@ -74,7 +79,7 @@ export class FallbackMockProvider implements LLMProviderStrategy {
       return await (execute as (i: unknown, o: typeof options) => unknown)(input, options);
     };
 
-    const intro = '_Offline demo mode (no Gemini API key configured)._\n\n';
+    const intro = `_${this.offlineNotice}_\n\n`;
 
     if (/(policy|allowed|maximum|limit|cap\b|rule|approval|per diem|politique)/.test(q)) {
       const policy = await run('searchTravelPolicy', { query: question });

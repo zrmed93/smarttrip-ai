@@ -1,7 +1,18 @@
 import { Logger } from '@nestjs/common';
-import { createGoogleGenerativeAI, type GoogleGenerativeAIProvider } from '@ai-sdk/google';
-import { embedMany, generateObject, generateText, stepCountIs, streamText, type UIMessageChunk } from 'ai';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import {
+  embedMany,
+  generateObject,
+  generateText,
+  stepCountIs,
+  streamText,
+  type EmbeddingModel,
+  type LanguageModel,
+  type UIMessageChunk,
+} from 'ai';
+import { CircuitOpenError, isTimeout, type DependencyBreaker } from '../common/circuit-breaker.js';
 import type { AppConfig } from '../config/app-config.js';
+import { FallbackMockProvider } from './fallback-mock.provider.js';
 import type {
   ChatStreamRequest,
   EmbeddingPurpose,
@@ -9,21 +20,49 @@ import type {
   StructuredRequest,
   TextRequest,
 } from './llm-provider.strategy.js';
+import { normalize } from './vector-math.js';
 
-/** Default strategy: Google Gemini through the Vercel AI SDK. */
+/** Models used by the provider; overridable so tests run against AI SDK mock models (no network). */
+export interface GeminiModels {
+  chat: LanguageModel;
+  embedding: EmbeddingModel;
+}
+
+/**
+ * Default strategy: Google Gemini through the Vercel AI SDK.
+ *
+ * Every Gemini call runs through the "gemini" circuit breaker (the AI SDK's own maxRetries run
+ * inside it). While the breaker is OPEN nothing is sent to Gemini and each operation degrades
+ * exactly like a failure would:
+ *  - streamChat         -> FallbackMockProvider (offline answers built from the real tools)
+ *  - generateStructured -> request.fallback() (deterministic result from business logic)
+ *  - generateText       -> rejects (the briefing worker retries, then dead-letters as before)
+ *  - embed              -> rejects with CircuitOpenError (HTTP 503). Never mock vectors: they
+ *                          would be written to, or searched against, the real RAG store.
+ */
 export class GeminiProvider implements LLMProviderStrategy {
   private readonly logger = new Logger(GeminiProvider.name);
-  private readonly google: GoogleGenerativeAIProvider;
+  private readonly models: GeminiModels;
+  private readonly offline: FallbackMockProvider;
   readonly name: string;
 
-  constructor(private readonly config: AppConfig['llm']) {
-    if (!config.apiKey) throw new Error('GeminiProvider requires GEMINI_API_KEY');
-    this.google = createGoogleGenerativeAI({ apiKey: config.apiKey });
+  constructor(
+    private readonly config: AppConfig['llm'],
+    private readonly breaker: DependencyBreaker,
+    models?: GeminiModels,
+  ) {
+    if (!models && !config.apiKey) throw new Error('GeminiProvider requires GEMINI_API_KEY');
+    if (models) {
+      this.models = models;
+    } else {
+      const google = createGoogleGenerativeAI({ apiKey: config.apiKey });
+      this.models = { chat: google(config.chatModel), embedding: google.embedding(config.embeddingModel) };
+    }
+    this.offline = new FallbackMockProvider(
+      config.embeddingDimensions,
+      'Gemini is temporarily unavailable, so this answer comes from offline mode.',
+    );
     this.name = `gemini:${config.chatModel}`;
-  }
-
-  private get chatModel() {
-    return this.google(this.config.chatModel);
   }
 
   /** Latency controls shared by every generation call: thinking depth and retry count. */
@@ -37,21 +76,57 @@ export class GeminiProvider implements LLMProviderStrategy {
     };
   }
 
-  streamChat({ instructions, messages, tools, maxSteps }: ChatStreamRequest): ReadableStream<UIMessageChunk> {
-    const result = streamText({
-      model: this.chatModel,
-      instructions,
-      messages,
-      tools,
-      stopWhen: stepCountIs(maxSteps),
-      ...this.generationOptions,
-      // Each model round trip gets the LLM budget; a hung step ends the turn instead of the spinner running forever.
-      timeout: { stepMs: this.config.timeoutMs, totalMs: this.config.timeoutMs * maxSteps },
-      onError: ({ error }) => this.logger.error(`streamText failed: ${describe(error)}`),
-    });
-    return result.toUIMessageStream({
-      onError: (error) => `The AI assistant is temporarily unavailable (${describe(error)}).`,
-    });
+  streamChat(request: ChatStreamRequest): ReadableStream<UIMessageChunk> {
+    const { instructions, messages, tools, maxSteps } = request;
+    const totalMs = this.config.timeoutMs * maxSteps;
+    let stream: ReadableStream<UIMessageChunk> | undefined;
+
+    // The breaker samples the whole streamed turn: the promise settles when the stream ends.
+    // DependencyBreaker invokes the thunk synchronously when it admits the call, so `stream`
+    // is set right after execute() returns, or left undefined when the breaker rejects.
+    this.breaker
+      .execute(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const settle = (error?: unknown) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(guard);
+              if (error === undefined) resolve();
+              else reject(error);
+            };
+            // A stream nobody reads never ends: settle neutrally so a HALF_OPEN trial cannot hang forever.
+            const guard = setTimeout(() => settle(), totalMs + 5000);
+            guard.unref();
+
+            const result = streamText({
+              model: this.models.chat,
+              instructions,
+              messages,
+              tools,
+              stopWhen: stepCountIs(maxSteps),
+              ...this.generationOptions,
+              // Each model round trip gets the LLM budget; a hung step ends the turn instead of the spinner running forever.
+              timeout: { stepMs: this.config.timeoutMs, totalMs },
+              onError: ({ error }) => {
+                this.logger.error(`streamText failed: ${describe(error)}`);
+                settle(error);
+              },
+              onFinish: () => settle(),
+              // Timeouts end the stream through onAbort: they count as failures, other aborts do not.
+              onAbort: ({ reason }) => settle(isTimeout(reason) ? reason : undefined),
+            });
+            stream = result.toUIMessageStream({
+              onError: (error) => `The AI assistant is temporarily unavailable (${describe(error)}).`,
+            });
+          }),
+      )
+      .catch(() => undefined); // outcome already logged; it only feeds the breaker
+
+    if (stream) return stream;
+    this.logger.warn('Gemini circuit open: answering chat with FallbackMockProvider');
+    return this.offline.streamChat(request);
   }
 
   async generateStructured<T>({
@@ -63,59 +138,64 @@ export class GeminiProvider implements LLMProviderStrategy {
     fallback,
   }: StructuredRequest<T>): Promise<T> {
     try {
-      const { object } = await generateObject({
-        model: this.chatModel,
-        instructions,
-        prompt,
-        schema,
-        schemaName,
-        schemaDescription,
-        ...this.generationOptions,
-        timeout: this.config.timeoutMs,
-      });
+      const { object } = await this.breaker.execute(() =>
+        generateObject({
+          model: this.models.chat,
+          instructions,
+          prompt,
+          schema,
+          schemaName,
+          schemaDescription,
+          ...this.generationOptions,
+          timeout: this.config.timeoutMs,
+        }),
+      );
       return object as T;
     } catch (error) {
       // Degrade instead of breaking the user flow: the fallback is computed by business logic from real data.
-      this.logger.warn(`generateObject(${schemaName}) failed, using deterministic fallback: ${describe(error)}`);
+      this.logger.warn(
+        error instanceof CircuitOpenError
+          ? `generateObject(${schemaName}) skipped, Gemini circuit open: using deterministic fallback`
+          : `generateObject(${schemaName}) failed, using deterministic fallback: ${describe(error)}`,
+      );
       return schema.parse(fallback());
     }
   }
 
   async generateText({ instructions, prompt }: TextRequest): Promise<string> {
-    const { text } = await generateText({
-      model: this.chatModel,
-      instructions,
-      prompt,
-      ...this.generationOptions,
-      timeout: this.config.timeoutMs,
-    });
+    const { text } = await this.breaker.execute(() =>
+      generateText({
+        model: this.models.chat,
+        instructions,
+        prompt,
+        ...this.generationOptions,
+        timeout: this.config.timeoutMs,
+      }),
+    );
     return text.trim();
   }
 
   async embed(values: string[], purpose: EmbeddingPurpose): Promise<number[][]> {
     if (values.length === 0) return [];
-    const { embeddings } = await embedMany({
-      model: this.google.embedding(this.config.embeddingModel),
-      values,
-      maxParallelCalls: 2,
-      maxRetries: this.config.maxRetries,
-      // A chat query is one short text; a policy upload may span several batched requests.
-      abortSignal: AbortSignal.timeout(purpose === 'query' ? this.config.timeoutMs : this.config.timeoutMs * 4),
-      providerOptions: {
-        google: {
-          outputDimensionality: this.config.embeddingDimensions,
-          taskType: purpose === 'document' ? 'RETRIEVAL_DOCUMENT' : 'RETRIEVAL_QUERY',
+    const { embeddings } = await this.breaker.execute(() =>
+      embedMany({
+        model: this.models.embedding,
+        values,
+        maxParallelCalls: 2,
+        maxRetries: this.config.maxRetries,
+        // A chat query is one short text; a policy upload may span several batched requests.
+        abortSignal: AbortSignal.timeout(purpose === 'query' ? this.config.timeoutMs : this.config.timeoutMs * 4),
+        providerOptions: {
+          google: {
+            outputDimensionality: this.config.embeddingDimensions,
+            taskType: purpose === 'document' ? 'RETRIEVAL_DOCUMENT' : 'RETRIEVAL_QUERY',
+          },
         },
-      },
-    });
+      }),
+    );
     // Truncated Matryoshka embeddings are not unit-length: re-normalise for cosine search.
     return embeddings.map(normalize);
   }
-}
-
-export function normalize(vector: number[]): number[] {
-  const norm = Math.hypot(...vector);
-  return norm === 0 ? vector : vector.map((v) => v / norm);
 }
 
 function describe(error: unknown): string {

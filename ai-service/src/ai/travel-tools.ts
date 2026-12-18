@@ -1,5 +1,6 @@
 import { tool } from 'ai';
 import { z } from 'zod';
+import { CircuitOpenError } from '../common/circuit-breaker.js';
 import { HttpError } from '../common/retry.js';
 import type { BookingClientService } from '../booking-client/booking-client.service.js';
 import type { DocumentsService } from '../documents/documents.service.js';
@@ -7,6 +8,8 @@ import type { DocumentsService } from '../documents/documents.service.js';
 /**
  * The three tools the chat model may call. Tool failures are returned as
  * { error } objects (not thrown) so the model can explain the problem to the user.
+ * When a dependency's circuit breaker is OPEN the tool answers at once with
+ * { error, temporarilyUnavailable: true } instead of waiting for timeouts and retries.
  */
 export function createTravelTools(deps: {
   documents: DocumentsService;
@@ -73,6 +76,12 @@ export function createTravelTools(deps: {
 
 export type TravelTools = ReturnType<typeof createTravelTools>;
 
-function toolError(prefix: string, error: unknown) {
+export function toolError(prefix: string, error: unknown): { error: string; temporarilyUnavailable?: true } {
+  if (error instanceof CircuitOpenError) {
+    return {
+      error: `${error.dependency} is temporarily unavailable, so this information cannot be fetched right now. Please try again in a moment.`,
+      temporarilyUnavailable: true,
+    };
+  }
   return { error: `${prefix}: ${error instanceof Error ? error.message : String(error)}` };
 }

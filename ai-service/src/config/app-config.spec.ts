@@ -30,6 +30,15 @@ describe('loadConfig', () => {
     assert.deepEqual({ thinkingLevel, timeoutMs, maxRetries }, { thinkingLevel: 'low', timeoutMs: 30000, maxRetries: 1 });
   });
 
+  it('defaults and overrides the per-dependency circuit breaker settings', () => {
+    const d = loadConfig({}).circuitBreakers;
+    assert.deepEqual(d.gemini, { volumeThreshold: 5, errorThresholdPercentage: 50, resetTimeoutMs: 30000, rollingWindowMs: 60000 });
+    assert.deepEqual(d.bookingService, { volumeThreshold: 5, errorThresholdPercentage: 50, resetTimeoutMs: 15000, rollingWindowMs: 60000 });
+    const o = loadConfig({ BOOKING_BREAKER_VOLUME_THRESHOLD: '3', GEMINI_BREAKER_RESET_TIMEOUT_MS: '5000', BREAKER_ROLLING_WINDOW_MS: '20000' }).circuitBreakers;
+    assert.deepEqual([o.bookingService.volumeThreshold, o.gemini.resetTimeoutMs, o.gemini.rollingWindowMs], [3, 5000, 20000]);
+    assert.throws(() => loadConfig({ GEMINI_BREAKER_ERROR_PERCENT: '100' }), /GEMINI_BREAKER_ERROR_PERCENT/);
+  });
+
   it('reads the LLM latency settings and rejects an unknown thinking level', () => {
     const llm = loadConfig({ GEMINI_THINKING_LEVEL: 'default', LLM_TIMEOUT_MS: '5000', LLM_MAX_RETRIES: '0' }).llm;
     assert.deepEqual([llm.thinkingLevel, llm.timeoutMs, llm.maxRetries], ['default', 5000, 0]);

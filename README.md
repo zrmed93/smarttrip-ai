@@ -96,6 +96,27 @@
 
 Any message that is malformed, fails schema validation, or keeps failing after in-process retries is rejected with `requeue=false` and lands in **`smarttrip.dlq`**. Nothing is ever requeued in a loop.
 
+### Circuit breakers (ai-service)
+
+```
+ CLOSED --(> ERROR_PERCENT of calls failed, after VOLUME_THRESHOLD calls in the window)--> OPEN
+ OPEN   --(RESET_TIMEOUT_MS)--> HALF_OPEN --trial succeeds--> CLOSED
+                                         --trial fails-----> OPEN
+```
+
+While a breaker is OPEN, calls are rejected at once (`CircuitOpenError`) without touching the dependency, and each feature degrades:
+
+| Dependency | Operation | While OPEN |
+|---|---|---|
+| Gemini (breaker inside `GeminiProvider`) | chat (`streamChat`) | Offline answer from `FallbackMockProvider`, built from the real tools |
+| | itinerary (`generateStructured`) | Deterministic fallback itinerary computed from real hotels, wallet and policy |
+| | briefing worker (`generateText`) | Rejects with no retries. The message is dead-lettered (`requeue=false`), as for any failure |
+| | embeddings (`embed`) | **503** `{ statusCode, message }` + `Retry-After`. Never mock vectors, because they would corrupt the RAG store. Policy search inside chat or itinerary is skipped. |
+| booking-service (`BookingClientService`) | chat tools | `{ error: "booking-service is temporarily unavailable…", temporarilyUnavailable: true }` |
+| | `POST /api/ai/itinerary` | **503** `{ statusCode, message }` + `Retry-After` |
+
+State changes are logged (`[CircuitBreaker:gemini] state -> OPEN …`). `GET /api/ai/health` lists `circuitBreakers` (state, rolling-window counts, `retryAfterMs`). Any breaker that is not CLOSED turns `status` into `"degraded"`. The endpoint still returns HTTP 200, so the container is not restarted while it keeps serving.
+
 **If RabbitMQ is down** when a booking is made, the booking still succeeds (201, wallet debited). `booking.confirmed` waits in `booking_db.outbox_events`. The relay retries with exponential backoff (1 s doubling up to 5 min, recording `attempts` and `last_error`) and delivers the event once the broker is back. A row is marked published only after the broker's publisher confirm. A nack, an unroutable return (`mandatory=true`) or a confirm timeout counts as a failed attempt. Delivery is at-least-once with a stable `eventId`, so the idempotent consumer absorbs any re-send. The backlog (`pending`, `oldestPendingAgeSeconds`) is shown in `GET :8080/actuator/health` under `components.outbox`.
 
 ---
@@ -115,6 +136,7 @@ Any message that is malformed, fails schema validation, or keeps failing after i
 | **API Gateway** | Nginx ([gateway/nginx.conf](gateway/nginx.conf)) in Compose; ingress-nginx ([k8s/ingress.yaml](k8s/ingress.yaml)) in Kubernetes. | One origin, so no CORS in production. Routing is centralised, `X-Request-Id` is propagated, and streaming is handled at the edge (`proxy_buffering off`). |
 | **Repository + DTO** | JPA entities (`Hotel`, `UserWallet`, `Booking`) never leave the service layer. Java records serve as request/response DTOs, with Bean Validation and RFC 7807 `ProblemDetail` errors. | The public API stays stable while the persistence model evolves. Inputs are validated at the boundary. |
 | **Contract-first events** | Java `record` ⇄ Zod schema, changed in the same commit. New fields are additive and `.nullish()` on the consumer. | Producer and consumer can be deployed independently without breaking each other. |
+| **Circuit Breaker** | One breaker per dependency (`gemini`, `booking-service`): opossum, wrapped by `DependencyBreaker` in [ai-service/src/common/circuit-breaker.ts](ai-service/src/common/circuit-breaker.ts). Retries run *inside* the breaker. Timeouts, network errors, 429 and 5xx count as failures. Other 4xx do not. | During an ongoing outage, requests fail fast or degrade instead of each one paying timeouts plus 3 retries. See *Circuit breakers* below. |
 | **Resilient startup** | The AMQP connection runs in the background with backoff and auto-reconnect. Healthchecks report DB, vector store and broker status. | The HTTP API starts even if RabbitMQ is down. `depends_on: service_healthy` orders startup. |
 
 > 📚 Study guide covering every pattern above, the patterns not used yet (Outbox, Circuit Breaker, Saga, CQRS, Event Sourcing), a microservices glossary and a roadmap: **[docs/MICROSERVICES-PATTERNS.md](docs/MICROSERVICES-PATTERNS.md)**
@@ -140,7 +162,7 @@ When all containers report `healthy` (`docker compose ps`), open:
 |---|---|
 | **http://localhost** | The app, through the API gateway |
 | http://localhost/api/core/swagger-ui.html | booking-service OpenAPI / Swagger UI |
-| http://localhost/api/ai/health | ai-service health: LLM provider, DB, vector store, RabbitMQ |
+| http://localhost/api/ai/health | ai-service health: LLM provider, DB, vector store, RabbitMQ, circuit breakers (`status: degraded` while one is open) |
 | http://localhost:8080/actuator/health | booking-service health: DB, RabbitMQ, outbox backlog (`pending`, `oldestPendingAgeSeconds`) |
 | http://localhost:15672 | RabbitMQ management (`smarttrip` / `smarttrip`, or your `.env` values) |
 
@@ -226,6 +248,9 @@ All configuration comes from environment variables (12-factor), with working def
 | `GEMINI_CHAT_MODEL` / `GEMINI_EMBEDDING_MODEL` | `gemini-3.5-flash` / `gemini-embedding-001` | Models (embeddings truncated to 768 dims) |
 | `GEMINI_THINKING_LEVEL` | `low` | Gemini 3.x reasoning depth (`default` \| `minimal` \| `low` \| `medium` \| `high`); higher is slower |
 | `LLM_TIMEOUT_MS` / `LLM_MAX_RETRIES` | `30000` / `1` | Per LLM call (per chat step) timeout; AI SDK retries on 429/5xx |
+| `BREAKER_ROLLING_WINDOW_MS` | `60000` | Rolling window over which breaker error rates are computed |
+| `GEMINI_BREAKER_VOLUME_THRESHOLD` / `_ERROR_PERCENT` / `_RESET_TIMEOUT_MS` | `5` / `50` / `30000` | Gemini breaker: minimum calls before it may open, failure % that opens it, OPEN cooldown before a HALF_OPEN trial |
+| `BOOKING_BREAKER_VOLUME_THRESHOLD` / `_ERROR_PERCENT` / `_RESET_TIMEOUT_MS` | `5` / `50` / `15000` | booking-service breaker, same meaning |
 | `VECTOR_STORE` | `pgvector` | `pgvector` (ai_db) \| `qdrant` |
 | `BOOKING_DB_USER` / `BOOKING_DB_PASSWORD` | `booking_user` / `booking_pass` | booking-service credentials (booking_db only) |
 | `AI_DB_USER` / `AI_DB_PASSWORD` | `ai_user` / `ai_pass` | ai-service credentials (ai_db only) |

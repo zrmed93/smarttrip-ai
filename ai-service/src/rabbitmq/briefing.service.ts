@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { z } from 'zod';
+import { CircuitOpenError } from '../common/circuit-breaker.js';
 import { withRetry } from '../common/retry.js';
 import { LLM_PROVIDER, type LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
 import { BookingEventsPublisher } from './booking-events.publisher.js';
@@ -48,9 +49,11 @@ export class BriefingService {
   async process(event: BookingConfirmedEvent, requestId?: string): Promise<BriefingOutcome> {
     if (await this.processedEvents.isProcessed(event.eventId)) return 'already-processed';
 
+    // Gemini circuit OPEN: fail at once (no pointless retries); the consumer dead-letters as for any failure.
     const briefing = await withRetry(() => this.llm.generateText(this.buildPrompt(event)), {
       maxAttempts: 3,
       baseDelayMs: 1000,
+      shouldRetry: (err) => !(err instanceof CircuitOpenError),
       onRetry: (err, attempt, delay) =>
         this.logger.warn(
           `Briefing generation eventId=${event.eventId} bookingRef=${event.bookingRef} failed (attempt ${attempt}): ${err instanceof Error ? err.message : err}; retrying in ${delay}ms`,

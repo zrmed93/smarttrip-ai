@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { BreakerSettings } from '../common/circuit-breaker.js';
 
 /**
  * Typed, validated configuration read once from process.env at boot.
@@ -62,6 +63,17 @@ const envSchema = z.object({
   BOOKING_SERVICE_URL: z.string().url().default('http://localhost:8080'),
   HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
 
+  // Circuit breakers (one per dependency; retries run inside). A breaker opens when more than
+  // ERROR_PERCENT of the calls in the rolling window failed (timeouts, network errors, 429, 5xx),
+  // once at least VOLUME_THRESHOLD calls were made; it stays open RESET_TIMEOUT_MS, then lets one trial through.
+  BREAKER_ROLLING_WINDOW_MS: z.coerce.number().int().min(1000).default(60000),
+  GEMINI_BREAKER_VOLUME_THRESHOLD: z.coerce.number().int().positive().default(5),
+  GEMINI_BREAKER_ERROR_PERCENT: z.coerce.number().int().min(1).max(99).default(50),
+  GEMINI_BREAKER_RESET_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+  BOOKING_BREAKER_VOLUME_THRESHOLD: z.coerce.number().int().positive().default(5),
+  BOOKING_BREAKER_ERROR_PERCENT: z.coerce.number().int().min(1).max(99).default(50),
+  BOOKING_BREAKER_RESET_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
+
   DEMO_USER_ID: z.coerce.number().int().positive().default(1),
 });
 
@@ -96,6 +108,7 @@ export type AppConfig = {
     bookingBriefed: EventRoute;
   };
   bookingService: { baseUrl: string; timeoutMs: number };
+  circuitBreakers: { gemini: BreakerSettings; bookingService: BreakerSettings };
   demoUserId: number;
 };
 
@@ -166,6 +179,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     bookingService: {
       baseUrl: e.BOOKING_SERVICE_URL.replace(/\/+$/, ''),
       timeoutMs: e.HTTP_TIMEOUT_MS,
+    },
+    circuitBreakers: {
+      gemini: {
+        volumeThreshold: e.GEMINI_BREAKER_VOLUME_THRESHOLD,
+        errorThresholdPercentage: e.GEMINI_BREAKER_ERROR_PERCENT,
+        resetTimeoutMs: e.GEMINI_BREAKER_RESET_TIMEOUT_MS,
+        rollingWindowMs: e.BREAKER_ROLLING_WINDOW_MS,
+      },
+      bookingService: {
+        volumeThreshold: e.BOOKING_BREAKER_VOLUME_THRESHOLD,
+        errorThresholdPercentage: e.BOOKING_BREAKER_ERROR_PERCENT,
+        resetTimeoutMs: e.BOOKING_BREAKER_RESET_TIMEOUT_MS,
+        rollingWindowMs: e.BREAKER_ROLLING_WINDOW_MS,
+      },
     },
     demoUserId: e.DEMO_USER_ID,
   };

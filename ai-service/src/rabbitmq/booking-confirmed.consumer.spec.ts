@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { ConsumeMessage } from 'amqplib';
+import { CircuitOpenError } from '../common/circuit-breaker.js';
 import { loadConfig } from '../config/app-config.js';
 import type { LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
 import type { AmqpConnection } from './amqp-connection.service.js';
@@ -20,11 +21,13 @@ class Harness {
   llmCalls = 0;
   llmFailures = 0;
   publishFailures = 0;
+  llmError: Error | undefined;
 
   readonly llm = {
     name: 'fake',
     generateText: async () => {
       this.llmCalls++;
+      if (this.llmError) throw this.llmError;
       if (this.llmFailures-- > 0) throw new Error('LLM unavailable');
       return '### Packing list\n- Sunscreen';
     },
@@ -142,6 +145,20 @@ describe('BookingConfirmedConsumer + BriefingService', () => {
 
     assert.equal(h.published.length, 1);
     assert.equal(h.acks.length, 1);
+  });
+
+  it('Gemini circuit open: no retries, dead-lettered (requeue=false) and not marked processed', async () => {
+    h.llmError = new CircuitOpenError('gemini', 30_000);
+    const event = validEvent();
+    await h.deliver(event);
+
+    assert.equal(h.llmCalls, 1);
+    assert.equal(h.published.length, 0);
+    assert.equal(h.processed.has(event.eventId), false);
+    assert.deepEqual(
+      h.nacks.map((n) => n.requeue),
+      [false],
+    );
   });
 
   it('permanent publish failure after 3 attempts is dead-lettered and not marked processed', async () => {
