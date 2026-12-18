@@ -49,7 +49,7 @@ class OutboxTracingTest {
     private static final String TRACEPARENT = "^00-([0-9a-f]{32})-([0-9a-f]{16})-0[13]$";
     private static final MessagingProperties MESSAGING = new MessagingProperties("smarttrip.events",
             "smarttrip.booking.confirmed", "booking.confirmed", "smarttrip.dlx", "smarttrip.dlq",
-            "booking.confirmed.dead", "smarttrip.booking.briefed", "booking.briefed", "booking.briefed.dead");
+            "booking.confirmed.dead", "smarttrip.booking.briefed", "booking.briefed", "booking.briefed.dead", 10);
     private static final OutboxProperties PROPS = new OutboxProperties(10, Duration.ofSeconds(1),
             Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofSeconds(30), Duration.ofDays(7), Duration.ofHours(1));
 

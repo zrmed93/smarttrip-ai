@@ -133,6 +133,7 @@ Producer ──publish──► RabbitMQ ──deliver──► Consumer
 - **Problem it solves:** without it, a bad message is either lost (if acked) or loops forever and blocks the queue (if requeued).
 - **In SmartTrip:** each queue has `x-dead-letter-exchange = smarttrip.dlx` and a routing key of `<key>.dead`. Rejected messages land in `smarttrip.dlq`, and RabbitMQ adds an `x-death` header recording why.
 - **What gets dead-lettered:** malformed JSON, schema-invalid payloads, an unknown `bookingRef`, and failures that persist after 3 retries.
+- **The delivery limit:** the queues are quorum queues with `x-delivery-limit = 10`. A message that keeps coming back because its consumer crashes before acking (so it never gets the chance to nack it) is dead-lettered after 10 deliveries.
 - **What a DLQ does *not* fix:** messages that **never reached** the broker. That's the outbox's job ([§3.1](#31-transactional-outbox)).
 
 ### 2.9 Retry with Exponential Backoff (bounded retries)

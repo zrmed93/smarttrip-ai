@@ -509,6 +509,16 @@ class BookingFlowIT {
         rabbitmqctl("await_startup");
     }
 
+    @Test
+    void everyQueueIsAReplicatedQuorumQueue() throws Exception {
+        ExecResult result = RABBIT.execInContainer(
+                "rabbitmqctl", "list_queues", "--quiet", "--no-table-headers", "name", "type");
+        assertThat(result.getExitCode()).as(result.getStderr()).isZero();
+
+        assertThat(result.getStdout().lines().map(String::strip))
+                .contains(QUEUE + "\tquorum", BRIEFED_QUEUE + "\tquorum", DLQ + "\tquorum");
+    }
+
     private static void rabbitmqctl(String command) throws Exception {
         ExecResult result = RABBIT.execInContainer("rabbitmqctl", command);
         assertThat(result.getExitCode()).as("rabbitmqctl %s: %s", command, result.getStderr()).isZero();

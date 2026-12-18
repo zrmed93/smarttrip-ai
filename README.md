@@ -124,6 +124,33 @@ State changes are logged (`[CircuitBreaker:gemini] state -> OPEN …`). `GET /ap
 
 **If RabbitMQ is down** when a booking is made, the booking still succeeds (201, wallet debited). `booking.confirmed` waits in `booking_db.outbox_events`. The relay retries with exponential backoff (1 s doubling up to 5 min, recording `attempts` and `last_error`) and delivers the event once the broker is back. A row is marked published only after the broker's publisher confirm. A nack, an unroutable return (`mandatory=true`) or a confirm timeout counts as a failed attempt. Delivery is at-least-once with a stable `eventId`, so the idempotent consumer absorbs any re-send. The backlog (`pending`, `oldestPendingAgeSeconds`) is shown in `GET :8080/actuator/health` under `components.outbox`.
 
+### Quorum queues (replicated broker)
+
+All three queues (`smarttrip.booking.confirmed`, `smarttrip.booking.briefed`, `smarttrip.dlq`) are **quorum queues**: RabbitMQ keeps a copy of each queue on several broker nodes and uses the Raft consensus algorithm to agree on its contents. A publish is confirmed only after a majority of those copies has written the message. The outbox relay waits for that confirm before it sets `published_at`, so an event marked published is already on 2 of 3 nodes.
+
+| | Docker Compose | Kubernetes |
+|---|---|---|
+| Broker | 1 node | 3-node cluster (`k8s/rabbitmq.yaml`) |
+| Copies per queue | 1 (same safety as a durable queue) | 3, survives losing any 1 node |
+| Losing a node | broker down, the outbox buffers `booking.confirmed` | the queues elect a new leader on another node within seconds, and clients reconnect through the `rabbitmq` Service |
+
+- **How the cluster forms.** Nodes find each other through the Kubernetes API (`rabbitmq_peer_discovery_k8s`, a Role that can only read the headless Service's endpoints) and share the Erlang cookie from `smarttrip-secrets`. A queue declared before every node has joined gets its missing copies added automatically (`quorum_queue.continuous_membership_reconciliation`).
+- **Safe rollouts.** Pods are replaced one at a time. `preStop` runs `rabbitmq-upgrade await_online_quorum_plus_one`, and the PodDisruptionBudget allows one broker down at a time, so no queue loses its majority during an upgrade or a node drain. `pause_minority` makes a node that is cut off from the others stop serving instead of accepting writes that would conflict.
+- **Delivery limit.** `x-delivery-limit = 10`: a message redelivered 10 times (its consumer crashed or lost the connection before acking) is dead-lettered to `smarttrip.dlq` with `x-death` reason `delivery_limit`, instead of crash-looping the consumer.
+- **The arguments are part of the contract.** Both services declare every queue, and RabbitMQ rejects a declaration whose arguments differ (`PRECONDITION_FAILED`). `RabbitMqConfigTest` and `amqp-connection.service.spec.ts` pin the same values, and `BookingFlowIT` checks that a real broker reports `quorum`.
+
+**Upgrading an existing broker.** A classic queue cannot be turned into a quorum queue in place. On a broker created before this change, both services get `PRECONDITION_FAILED` (`inequivalent arg 'x-queue-type'`) until the old queues are deleted. Stop the services, then delete the queues. No `booking.confirmed` is lost: events that are not delivered stay in the outbox and are re-sent.
+
+```bash
+docker compose stop booking-service ai-service
+for q in smarttrip.booking.confirmed smarttrip.booking.briefed smarttrip.dlq; do
+  docker compose exec rabbitmq rabbitmqctl delete_queue "$q"
+done
+docker compose up -d booking-service ai-service     # both redeclare the queues as quorum queues
+```
+
+Messages still sitting in those queues (pending briefings, dead letters) are deleted with them. For a throwaway demo stack, `docker compose down -v` does the same. In Kubernetes, the node names change with clustering (`rabbit@rabbitmq-N.rabbitmq-headless…`), so start the cluster on fresh volumes: `kubectl -n smarttrip delete statefulset rabbitmq && kubectl -n smarttrip delete pvc -l app.kubernetes.io/name=rabbitmq`, then apply again.
+
 ### Observability
 
 Three signals, each answering a different question:
@@ -228,6 +255,7 @@ booking-service  smarttrip.booking.briefed receive               CONSUMER  (UPDA
 | **Event-Driven Choreography** | `booking.confirmed` (Java → Node) and `booking.briefed` (Node → Java) on topic exchange `smarttrip.events`. | Services stay decoupled in time and in code. A booking succeeds even when the AI or the LLM is down, and the briefing arrives later. |
 | **Idempotent consumers** | ai-service: `ai_db.processed_events` (eventId inbox). booking-service: `UPDATE … WHERE ai_briefing IS NULL`. | At-least-once delivery becomes effectively-once processing. A redelivery never calls the LLM twice and never overwrites a briefing. |
 | **Dead Letter Queue** | `x-dead-letter-exchange = smarttrip.dlx` → `smarttrip.dlq`, with manual acks and `requeue=false` on permanent failure. | Poison messages are isolated for inspection instead of blocking the queue or looping forever. |
+| **Replicated queues (quorum queues)** | Every queue is declared with `x-queue-type = quorum` by both services ([RabbitMqConfig](booking-service/src/main/java/com/smarttrip/booking/config/RabbitMqConfig.java), [amqp-connection.service.ts](ai-service/src/rabbitmq/amqp-connection.service.ts)). Kubernetes runs a 3-node RabbitMQ cluster ([k8s/rabbitmq.yaml](k8s/rabbitmq.yaml)). `x-delivery-limit = 10` dead-letters a message that keeps being redelivered. | A confirmed event is on a majority of nodes before the outbox marks it published, so losing one broker loses nothing and stops nothing. The delivery limit catches the poison message that crashes its consumer, which a `requeue=false` nack never sees. |
 | **Transactional Outbox** | `booking.confirmed` is inserted into `outbox_events` in the same `@Transactional` as the wallet debit and the booking ([OutboxWriter](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxWriter.java)). A polling relay ([OutboxRelay](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxRelay.java)) claims rows with `FOR UPDATE SKIP LOCKED`, publishes with confirms and `mandatory=true`, then sets `published_at`. Failures back off exponentially, and a cleanup job deletes old published rows. | No dual write: an event exists if and only if its booking committed. It survives a RabbitMQ outage or a crash right after commit. Replicas share the relay without coordination. |
 | **Retry with Exponential Backoff** | `withRetry` / `fetchWithRetry` (3 attempts, jitter, per-attempt timeout, 4xx fail fast) in [ai-service/src/common/retry.ts](ai-service/src/common/retry.ts). The Java consumer retries DB errors the same way. | Transient network, LLM and DB failures heal in-process. Permanent ones fail fast and go to the DLQ. |
 | **API Gateway** | Nginx ([gateway/nginx.conf](gateway/nginx.conf)) in Compose; ingress-nginx ([k8s/ingress.yaml](k8s/ingress.yaml)) in Kubernetes. | One origin, so no CORS in production. Routing is centralised, `X-Request-Id` is propagated, and streaming is handled at the edge (`proxy_buffering off`). The edge also applies the security headers and per-IP rate limits (see *Security Architecture*). |
@@ -569,7 +597,7 @@ docker build -t smarttrip/frontend:1.0.0        frontend
 kind load docker-image smarttrip/booking-service:1.0.0 smarttrip/ai-service:1.0.0 smarttrip/frontend:1.0.0
 
 # 2. Configure secrets (git-ignored copy)
-cp k8s/configmap-secret.example.yaml k8s/configmap-secret.yaml   # set GEMINI_API_KEY, passwords
+cp k8s/configmap-secret.example.yaml k8s/configmap-secret.yaml   # set GEMINI_API_KEY, passwords, RABBITMQ_ERLANG_COOKIE
 
 # 3. Deploy (the flag lets kustomize reuse /db as the Postgres bootstrap ConfigMap)
 kubectl kustomize --load-restrictor LoadRestrictionsNone k8s | kubectl apply -f -
@@ -584,7 +612,7 @@ open http://smarttrip.local
 | `namespace.yaml`, `kustomization.yaml` | `smarttrip` namespace; one-command apply; `postgres-init` ConfigMap generated from `/db` |
 | `configmap-secret.example.yaml` | `smarttrip-config` (non-secret settings) and `smarttrip-secrets` (API key, DB and broker passwords) |
 | `postgres.yaml` | pgvector StatefulSet + headless Service. Creates `booking_db` and `ai_db` on first start. |
-| `rabbitmq.yaml` | Broker StatefulSet + Service (AMQP and management) |
+| `rabbitmq.yaml` | 3-node broker cluster: StatefulSet (parallel start, anti-affinity, `preStop` waits for quorum), Service (AMQP and management), headless Service for clustering, peer-discovery RBAC, config, PDB |
 | `booking-service.yaml` | Deployment (2 replicas, Actuator probes) + Service + PDB |
 | `ai-service.yaml` | Deployment (competing consumers) + Service + HPA + PDB |
 | `frontend.yaml` | Deployment + Service |

@@ -121,6 +121,8 @@ export type AppConfig = {
     exchange: string;
     deadLetterExchange: string;
     deadLetterQueue: string;
+    /** x-delivery-limit of the quorum event queues (QUORUM_DELIVERY_LIMIT). */
+    deliveryLimit: number;
     /** Consumed: booking-service -> ai-service. */
     bookingConfirmed: EventRoute;
     /** Published: ai-service -> booking-service. */
@@ -143,6 +145,14 @@ const route = (routingKey: string, queue: string): EventRoute => ({
   queue,
   deadLetterRoutingKey: `${routingKey}.dead`,
 });
+
+/**
+ * Every queue is a quorum queue (x-queue-type = quorum, Raft-replicated). A message redelivered this many
+ * times (the consumer crashed or lost its connection before acking) is dead-lettered instead of looping.
+ * Part of the queue arguments, so it is not an env var: it must equal booking-service
+ * smarttrip.messaging.delivery-limit, or RabbitMQ rejects the second declaration with PRECONDITION_FAILED.
+ */
+export const QUORUM_DELIVERY_LIMIT = 10;
 
 export const APP_CONFIG = Symbol('APP_CONFIG');
 
@@ -200,6 +210,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       exchange: e.RABBITMQ_EXCHANGE,
       deadLetterExchange: e.RABBITMQ_DEAD_LETTER_EXCHANGE,
       deadLetterQueue: e.RABBITMQ_DEAD_LETTER_QUEUE,
+      deliveryLimit: QUORUM_DELIVERY_LIMIT,
       bookingConfirmed: route(e.RABBITMQ_BOOKING_CONFIRMED_ROUTING_KEY, e.RABBITMQ_BOOKING_CONFIRMED_QUEUE),
       bookingBriefed: route(e.RABBITMQ_BOOKING_BRIEFED_ROUTING_KEY, e.RABBITMQ_BOOKING_BRIEFED_QUEUE),
     },

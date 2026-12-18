@@ -45,7 +45,7 @@ class BookingConfirmedEventContractTest {
 
     private static final MessagingProperties PROPS = new MessagingProperties("smarttrip.events",
             "smarttrip.booking.confirmed", "booking.confirmed", "smarttrip.dlx", "smarttrip.dlq",
-            "booking.confirmed.dead", "smarttrip.booking.briefed", "booking.briefed", "booking.briefed.dead");
+            "booking.confirmed.dead", "smarttrip.booking.briefed", "booking.briefed", "booking.briefed.dead", 10);
 
     private static final OutboxProperties OUTBOX = new OutboxProperties(50, Duration.ofSeconds(1),
             Duration.ofSeconds(5), Duration.ofSeconds(1), Duration.ofMinutes(5), Duration.ofDays(7), Duration.ofHours(1));

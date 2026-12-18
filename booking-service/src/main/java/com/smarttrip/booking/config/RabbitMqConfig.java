@@ -22,12 +22,19 @@ import tools.jackson.databind.json.JsonMapper;
  *
  *   smarttrip.events (topic) --booking.confirmed--> smarttrip.booking.confirmed   (booking -> ai-service)
  *                            --booking.briefed---->  smarttrip.booking.briefed     (ai-service -> booking)
+ *                                                    | x-queue-type           = quorum
+ *                                                    | x-delivery-limit       = 10
  *                                                    | x-dead-letter-exchange = smarttrip.dlx
- *   smarttrip.dlx (direct)  --booking.confirmed.dead--> smarttrip.dlq
+ *   smarttrip.dlx (direct)  --booking.confirmed.dead--> smarttrip.dlq             (x-queue-type = quorum)
  *                           --booking.briefed.dead---->  smarttrip.dlq
  *
- * NOTE: ai-service declares both queues too, with exactly the same arguments; any difference makes
- * RabbitMQ reject the declaration with PRECONDITION_FAILED.
+ * Every queue is a quorum queue: its messages are replicated with Raft to a majority of the cluster nodes
+ * before the publisher confirm, so a confirmed event survives the loss of a minority of nodes (k8s runs
+ * three). On a single node (docker compose) they behave like durable queues with one replica.
+ *
+ * NOTE: ai-service declares all three queues too, with exactly the same arguments; any difference makes
+ * RabbitMQ reject the declaration with PRECONDITION_FAILED. An existing classic queue of the same name
+ * cannot be redeclared as quorum: delete it first (README, "Quorum queues").
  */
 @Configuration
 public class RabbitMqConfig {
@@ -47,6 +54,8 @@ public class RabbitMqConfig {
     @Bean
     Queue bookingConfirmedQueue(MessagingProperties p) {
         return QueueBuilder.durable(p.bookingConfirmedQueue())
+                .quorum()
+                .deliveryLimit(p.deliveryLimit())
                 .deadLetterExchange(p.deadLetterExchange())
                 .deadLetterRoutingKey(p.deadLetterRoutingKey())
                 .build();
@@ -55,6 +64,8 @@ public class RabbitMqConfig {
     @Bean
     Queue bookingBriefedQueue(MessagingProperties p) {
         return QueueBuilder.durable(p.bookingBriefedQueue())
+                .quorum()
+                .deliveryLimit(p.deliveryLimit())
                 .deadLetterExchange(p.deadLetterExchange())
                 .deadLetterRoutingKey(p.bookingBriefedDeadLetterRoutingKey())
                 .build();
@@ -62,7 +73,8 @@ public class RabbitMqConfig {
 
     @Bean
     Queue deadLetterQueue(MessagingProperties p) {
-        return QueueBuilder.durable(p.deadLetterQueue()).build();
+        // No delivery limit and no dead-letter exchange: the DLQ is the end of the line.
+        return QueueBuilder.durable(p.deadLetterQueue()).quorum().build();
     }
 
     @Bean

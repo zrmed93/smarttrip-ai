@@ -12,6 +12,8 @@ public record MessagingProperties(
         String deadLetterRoutingKey,
         String bookingBriefedQueue,
         String bookingBriefedRoutingKey,
-        String bookingBriefedDeadLetterRoutingKey
+        String bookingBriefedDeadLetterRoutingKey,
+        /** x-delivery-limit of the quorum event queues; must equal QUORUM_DELIVERY_LIMIT in ai-service app-config.ts. */
+        int deliveryLimit
 ) {
 }

@@ -65,6 +65,10 @@ smarttrip:
     booking-briefed-queue: smarttrip.booking.briefed
     booking-briefed-routing-key: booking.briefed
     booking-briefed-dead-letter-routing-key: booking.briefed.dead
+    # All queues are quorum queues (Raft-replicated across the cluster nodes). A message redelivered this
+    # many times (consumer crashed or lost its connection before acking) is dead-lettered instead of
+    # looping. Part of the queue arguments: must equal QUORUM_DELIVERY_LIMIT in ai-service app-config.ts.
+    delivery-limit: 10
   # Transactional Outbox relay (OutboxRelay / OutboxScheduler). Durations: 500ms, 1s, 5m, 7d ...
   outbox:
     batch-size: ${OUTBOX_BATCH_SIZE:50}

@@ -1,10 +1,19 @@
 # =============================================================================
-# RabbitMQ 3 (management) - event backbone
+# RabbitMQ 3 (management) - event backbone, 3-node cluster
 #   exchange smarttrip.events (topic) + smarttrip.dlx -> smarttrip.dlq
 # The topology is declared by the services themselves (idempotent declarations).
 #
-# Production note: run a 3-node cluster with quorum queues via the
-# RabbitMQ Cluster Operator, or use a managed broker.
+# Replication: every SmartTrip queue is a quorum queue (x-queue-type = quorum). Each one has a Raft
+# replica on all three nodes, and a message is confirmed to the publisher only once a majority (2 of 3)
+# has written it. So one node can be lost, restarted or rolled at any time without losing a confirmed
+# event or stopping the flow. Losing two nodes pauses the queues (pause_minority) rather than splitting them.
+#
+#   rabbitmq-0 ┐
+#   rabbitmq-1 ├─ found through the Kubernetes API (rabbitmq_peer_discovery_k8s, Role below),
+#   rabbitmq-2 ┘  addressed through the headless Service, sharing the Erlang cookie (Secret).
+#
+# Clients connect to the "rabbitmq" Service, which spreads connections over the ready nodes; after a
+# node failure they reconnect (both services auto-reconnect) and land on a surviving node.
 # =============================================================================
 apiVersion: v1
 kind: Service
@@ -25,6 +34,84 @@ spec:
       port: 15672
       targetPort: management
 ---
+# Stable DNS names for the nodes (rabbitmq-0.rabbitmq-headless...), used for clustering. Not-ready pods
+# are published too: a node must be able to find its peers before it can become ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq-headless
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/name: rabbitmq
+    app.kubernetes.io/part-of: smarttrip-ai
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: rabbitmq
+  ports:
+    - name: epmd
+      port: 4369
+      targetPort: epmd
+    - name: cluster-links
+      port: 25672
+      targetPort: cluster-links
+---
+# Peer discovery reads the endpoints of rabbitmq-headless; that is all this account may do.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rabbitmq
+  namespace: smarttrip
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rabbitmq-peer-discovery
+  namespace: smarttrip
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rabbitmq-peer-discovery
+  namespace: smarttrip
+subjects:
+  - kind: ServiceAccount
+    name: rabbitmq
+    namespace: smarttrip
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rabbitmq-peer-discovery
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  namespace: smarttrip
+data:
+  # Added to the image's conf.d/10-defaults.conf (console logging, listeners).
+  20-cluster.conf: |
+    cluster_formation.peer_discovery_backend = rabbit_peer_discovery_k8s
+    cluster_formation.k8s.host = kubernetes.default.svc
+    cluster_formation.k8s.address_type = hostname
+    cluster_formation.k8s.service_name = rabbitmq-headless
+    cluster_formation.k8s.hostname_suffix = .rabbitmq-headless.smarttrip.svc.cluster.local
+    # Never remove a node from the cluster automatically because its pod is gone for a while.
+    cluster_formation.node_cleanup.only_log_warning = true
+    # A node cut off from the majority stops serving instead of accepting writes that would diverge.
+    cluster_partition_handling = pause_minority
+    # A queue declared while only some nodes were up (first start, rollout) gets its missing replicas
+    # added as soon as the other nodes join, up to three.
+    quorum_queue.continuous_membership_reconciliation.enabled = true
+    quorum_queue.continuous_membership_reconciliation.target_group_size = 3
+  enabled_plugins: |
+    [rabbitmq_management,rabbitmq_prometheus,rabbitmq_peer_discovery_k8s].
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -35,8 +122,11 @@ metadata:
     app.kubernetes.io/component: message-broker
     app.kubernetes.io/part-of: smarttrip-ai
 spec:
-  serviceName: rabbitmq
-  replicas: 1
+  serviceName: rabbitmq-headless
+  replicas: 3 # odd, so a majority survives one failure; quorum queues need at least 3 to replicate
+  # All nodes start together so they can find each other (RabbitMQ's recommendation for peer discovery).
+  # Rolling updates still replace one pod at a time.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app.kubernetes.io/name: rabbitmq
@@ -53,8 +143,50 @@ spec:
         app.kubernetes.io/component: message-broker
         app.kubernetes.io/part-of: smarttrip-ai
     spec:
+      serviceAccountName: rabbitmq
+      # Enough for preStop to wait until the other nodes hold every queue's majority.
+      terminationGracePeriodSeconds: 180
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 999 # "rabbitmq" user of the image
+        runAsGroup: 999
         fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      affinity:
+        # One node per Kubernetes node where possible, so a machine failure takes out one replica only.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: rabbitmq
+      initContainers:
+        # Every node must share one Erlang cookie, readable by its owner only (Erlang refuses it otherwise).
+        # A Secret volume cannot be owned by uid 999 with mode 0600, so the cookie is copied into the volume.
+        - name: erlang-cookie
+          image: rabbitmq:3-management-alpine
+          command:
+            - sh
+            - -c
+            - >-
+              rm -f /var/lib/rabbitmq/.erlang.cookie &&
+              cp /tmp/erlang-cookie/RABBITMQ_ERLANG_COOKIE /var/lib/rabbitmq/.erlang.cookie &&
+              chmod 600 /var/lib/rabbitmq/.erlang.cookie
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 32Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+            - name: erlang-cookie
+              mountPath: /tmp/erlang-cookie
+              readOnly: true
       containers:
         - name: rabbitmq
           image: rabbitmq:3-management-alpine
@@ -65,14 +197,43 @@ spec:
               containerPort: 15672
             - name: prometheus # rabbitmq_prometheus plugin; /metrics/detailed?family=queue_coarse_metrics for per-queue depth
               containerPort: 15692
+            - name: epmd
+              containerPort: 4369
+            - name: cluster-links
+              containerPort: 25672
           env:
+            - name: MY_POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            # Node names must stay the same across restarts: a node's data and its quorum queue
+            # replicas belong to its name. Probes and CLI tools inherit these variables.
+            - name: RABBITMQ_USE_LONGNAME
+              value: "true"
+            - name: RABBITMQ_NODENAME
+              value: rabbit@$(MY_POD_NAME).rabbitmq-headless.smarttrip.svc.cluster.local
             - name: RABBITMQ_DEFAULT_USER
               valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_USER } }
             - name: RABBITMQ_DEFAULT_PASS
               valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_PASSWORD } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
           volumeMounts:
             - name: data
               mountPath: /var/lib/rabbitmq
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/20-cluster.conf
+              subPath: 20-cluster.conf
+              readOnly: true
+            - name: config
+              mountPath: /etc/rabbitmq/enabled_plugins
+              subPath: enabled_plugins
+              readOnly: true
+          lifecycle:
+            preStop:
+              exec:
+                # Before a node stops (rollout, drain), wait until every quorum queue keeps a majority
+                # without it, so stopping it never makes a queue unavailable.
+                command: ["rabbitmq-upgrade", "await_online_quorum_plus_one", "-t", "150"]
           startupProbe:
             exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
             periodSeconds: 10
@@ -90,6 +251,17 @@ spec:
           resources:
             requests: { cpu: 100m, memory: 256Mi }
             limits: { memory: 512Mi }
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
+        - name: erlang-cookie
+          secret:
+            secretName: smarttrip-secrets
+            items:
+              - key: RABBITMQ_ERLANG_COOKIE
+                path: RABBITMQ_ERLANG_COOKIE
+            defaultMode: 0440 # group 999 (fsGroup) may read it
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -98,3 +270,16 @@ spec:
         resources:
           requests:
             storage: 1Gi
+---
+# Voluntary disruptions (node drain, cluster upgrade) take down at most one broker at a time,
+# so every quorum queue keeps its majority.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rabbitmq
+  namespace: smarttrip
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq

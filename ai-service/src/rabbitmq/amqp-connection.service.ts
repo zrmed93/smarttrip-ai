@@ -103,15 +103,19 @@ export class AmqpConnection implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /** Declare the shared exchanges, the DLQ and one event queue with the SAME arguments as booking-service. */
+  /**
+   * Declare the shared exchanges, the DLQ and one event queue with the SAME arguments as booking-service
+   * (RabbitMqConfig). All queues are quorum queues, replicated across the cluster nodes.
+   */
   async assertEventQueue(channel: Channel, route: EventRoute): Promise<void> {
     const mq = this.config.rabbitmq;
     await channel.assertExchange(mq.exchange, 'topic', { durable: true });
     await channel.assertExchange(mq.deadLetterExchange, 'direct', { durable: true });
-    await channel.assertQueue(mq.deadLetterQueue, { durable: true });
+    await channel.assertQueue(mq.deadLetterQueue, { durable: true, arguments: { 'x-queue-type': 'quorum' } });
     await channel.bindQueue(mq.deadLetterQueue, mq.deadLetterExchange, route.deadLetterRoutingKey);
     await channel.assertQueue(route.queue, {
       durable: true,
+      arguments: { 'x-queue-type': 'quorum', 'x-delivery-limit': mq.deliveryLimit },
       deadLetterExchange: mq.deadLetterExchange,
       deadLetterRoutingKey: route.deadLetterRoutingKey,
     });
