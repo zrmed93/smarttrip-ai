@@ -51,6 +51,12 @@ describe('loadConfig', () => {
     assert.throws(() => loadConfig({ LLM_MAX_OUTPUT_TOKENS: '10' }), /LLM_MAX_OUTPUT_TOKENS/);
   });
 
+  it('reads the policy query-rewrite threshold (default 0.6, 0 disables) and rejects values outside 0..1', () => {
+    assert.equal(loadConfig({}).rag.rewriteBelowSimilarity, 0.6);
+    assert.equal(loadConfig({ POLICY_REWRITE_BELOW_SIMILARITY: '0' }).rag.rewriteBelowSimilarity, 0);
+    assert.throws(() => loadConfig({ POLICY_REWRITE_BELOW_SIMILARITY: '1.5' }), /POLICY_REWRITE_BELOW_SIMILARITY/);
+  });
+
   it('defaults to open uploads and requires a strong key in key mode', () => {
     assert.deepEqual(loadConfig({}).uploads, { mode: 'open', apiKey: undefined });
     assert.throws(() => loadConfig({ UPLOAD_MODE: 'key' }), /UPLOAD_API_KEY/);

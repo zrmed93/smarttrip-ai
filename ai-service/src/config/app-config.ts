@@ -30,6 +30,9 @@ const envSchema = z.object({
   // Upper bound on generated tokens per call (chat step, itinerary, briefing). OWASP LLM10 Unbounded Consumption.
   // Gemini 3.x counts thinking tokens against it, so keep headroom above the visible answer size.
   LLM_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(256).max(65536).default(8192),
+  // Chat policy search: when the best excerpt's cosine similarity is below this value, Gemini rephrases
+  // the query once and the better of the two searches is kept. 0 disables the rewrite.
+  POLICY_REWRITE_BELOW_SIMILARITY: z.coerce.number().min(0).max(1).default(0.6),
 
   // Policy PDF uploads (OWASP A01 / LLM04 data poisoning): "open" = anyone may upload (frictionless demo,
   // still rate-limited and validated); "key" = POST /documents/upload requires header X-Upload-Key = UPLOAD_API_KEY.
@@ -100,6 +103,8 @@ export type AppConfig = {
     maxOutputTokens: number;
   };
   uploads: { mode: 'open' | 'key'; apiKey: string | undefined };
+  /** Policy retrieval: a search whose best match scores below rewriteBelowSimilarity is retried once with a rephrased query (0 = off). */
+  rag: { rewriteBelowSimilarity: number };
   db: { host: string; port: number; database: string; user: string; password: string };
   vectorStore: {
     provider: 'pgvector' | 'qdrant';
@@ -165,6 +170,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       maxOutputTokens: e.LLM_MAX_OUTPUT_TOKENS,
     },
     uploads: { mode: e.UPLOAD_MODE, apiKey: uploadApiKey },
+    rag: { rewriteBelowSimilarity: e.POLICY_REWRITE_BELOW_SIMILARITY },
     db: {
       host: e.DB_HOST,
       port: e.DB_PORT,

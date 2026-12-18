@@ -12,7 +12,7 @@
 
 | | |
 |---|---|
-| **Policy-aware RAG** | Upload a corporate travel policy PDF. ai-service splits it into chunks, embeds them with Gemini and stores the vectors in pgvector. The chat agent cites the policy when it answers. |
+| **Policy-aware RAG** | Upload a corporate travel policy PDF. ai-service splits it into chunks, embeds them with Gemini and stores the vectors in pgvector. The chat agent cites the policy when it answers. When even the best excerpt is a weak match, Gemini rephrases the query in policy wording and the search runs once more (the better result set wins). |
 | **Tool-calling agent** | The chat streams token by token and calls three tools: `searchTravelPolicy`, `searchHotels` and `getWalletBalance`. The last two are live REST calls to the core service, made with retries. |
 | **Typed itineraries** | "Generate Official Itinerary" returns a Zod-validated JSON plan with the hotel, total cost in TND, whether it fits the budget, any **policy violation**, and a day-by-day schedule. |
 | **Transactional booking** | "Confirm & Pay" debits the wallet with a row-level lock in one ACID transaction, then publishes `booking.confirmed`. |
@@ -404,6 +404,7 @@ All configuration comes from environment variables (12-factor), with working def
 | `GEMINI_THINKING_LEVEL` | `low` | Gemini 3.x reasoning depth (`default` \| `minimal` \| `low` \| `medium` \| `high`); higher is slower |
 | `LLM_TIMEOUT_MS` / `LLM_MAX_RETRIES` | `30000` / `1` | Per LLM call (per chat step) timeout; AI SDK retries on 429/5xx |
 | `LLM_MAX_OUTPUT_TOKENS` | `8192` | Token cap per LLM call (OWASP LLM10); Gemini 3.x counts thinking tokens too |
+| `POLICY_REWRITE_BELOW_SIMILARITY` | `0.6` | Chat policy search: below this best-match cosine similarity, the query is rephrased once by Gemini and searched again; `0` disables |
 | `UPLOAD_MODE` / `UPLOAD_API_KEY` | `open` / *(empty)* | `key` makes policy uploads require header `X-Upload-Key` (key ≥ 16 chars), so strangers cannot replace the RAG source |
 | `BREAKER_ROLLING_WINDOW_MS` | `60000` | Rolling window over which breaker error rates are computed |
 | `GEMINI_BREAKER_VOLUME_THRESHOLD` / `_ERROR_PERCENT` / `_RESET_TIMEOUT_MS` | `5` / `50` / `30000` | Gemini breaker: minimum calls before it may open, failure % that opens it, OPEN cooldown before a HALF_OPEN trial |
