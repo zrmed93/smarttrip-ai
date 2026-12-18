@@ -3,7 +3,10 @@ package com.smarttrip.booking.messaging;
 import com.smarttrip.booking.config.MessagingProperties;
 import com.smarttrip.booking.config.OutboxProperties;
 import com.smarttrip.booking.entity.OutboxEvent;
+import com.smarttrip.booking.observability.RequestId;
 import com.smarttrip.booking.repository.OutboxEventRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpConnectException;
@@ -39,6 +42,9 @@ import java.util.concurrent.TimeoutException;
  * Delivery is at-least-once: if the broker received a message whose confirm timed out, or the commit
  * after the confirm fails, the row is sent again with the same eventId (= message-id), which consumers
  * de-duplicate.
+ * <p>
+ * Metrics: smarttrip_outbox_published_total and smarttrip_outbox_publish_failures_total (per attempt; the
+ * backlog gauges are in OutboxBacklogMetrics). Per-row log lines carry the row's stored request id.
  */
 @Component
 public class OutboxRelay {
@@ -52,14 +58,22 @@ public class OutboxRelay {
     private final MessagingProperties messaging;
     private final OutboxProperties props;
     private final JsonMapper jsonMapper;
+    private final Counter publishedCounter;
+    private final Counter failureCounter;
 
     public OutboxRelay(OutboxEventRepository repository, RabbitTemplate rabbitTemplate, MessagingProperties messaging,
-                       OutboxProperties props, JsonMapper jsonMapper) {
+                       OutboxProperties props, JsonMapper jsonMapper, MeterRegistry meterRegistry) {
         this.repository = repository;
         this.rabbitTemplate = rabbitTemplate;
         this.messaging = messaging;
         this.props = props;
         this.jsonMapper = jsonMapper;
+        this.publishedCounter = Counter.builder("smarttrip.outbox.published")
+                .description("Outbox events confirmed by RabbitMQ and marked published")
+                .register(meterRegistry);
+        this.failureCounter = Counter.builder("smarttrip.outbox.publish.failures")
+                .description("Failed outbox publish attempts (nack, unroutable, confirm timeout, broker down); retried with backoff")
+                .register(meterRegistry);
     }
 
     /** @return how many rows were confirmed and marked published in this run */
@@ -96,8 +110,11 @@ public class OutboxRelay {
             if (error == null) {
                 f.row().markPublished(Instant.now());
                 published++;
-                log.info("Outbox: published {} eventId={} bookingRef={} afterFailedAttempts={}",
-                        f.row().getRoutingKey(), f.row().getEventId(), f.row().getAggregateRef(), f.row().getAttempts());
+                publishedCounter.increment();
+                try (RequestId.Scope ignored = RequestId.scope(requestIdOf(f.row()))) {
+                    log.info("Outbox: published {} eventId={} bookingRef={} afterFailedAttempts={}",
+                            f.row().getRoutingKey(), f.row().getEventId(), f.row().getAggregateRef(), f.row().getAttempts());
+                }
             } else {
                 fail(f.row(), error);
             }
@@ -157,8 +174,20 @@ public class OutboxRelay {
         Instant now = Instant.now();
         Duration backoff = props.backoffFor(row.getAttempts() + 1);
         row.markFailed(error, now, backoff);
-        log.warn("Outbox: {} eventId={} bookingRef={} not published (failed attempt {}), retry in {}: {}",
-                row.getRoutingKey(), row.getEventId(), row.getAggregateRef(), row.getAttempts(), backoff, error);
+        failureCounter.increment();
+        try (RequestId.Scope ignored = RequestId.scope(requestIdOf(row))) {
+            log.warn("Outbox: {} eventId={} bookingRef={} not published (failed attempt {}), retry in {}: {}",
+                    row.getRoutingKey(), row.getEventId(), row.getAggregateRef(), row.getAttempts(), backoff, error);
+        }
+    }
+
+    /** The x-request-id stored with the row (null if none or unreadable: it is only used for logging here). */
+    private String requestIdOf(OutboxEvent row) {
+        try {
+            return RequestId.sanitize(jsonMapper.readValue(row.getHeaders(), HEADERS_TYPE).get(RequestId.AMQP_HEADER));
+        } catch (RuntimeException ex) {
+            return null;
+        }
     }
 
     private static String rootMessage(Throwable ex) {

@@ -12,10 +12,14 @@ import com.smarttrip.booking.messaging.BookingEventPublisher;
 import com.smarttrip.booking.repository.BookingRepository;
 import com.smarttrip.booking.repository.HotelRepository;
 import com.smarttrip.booking.repository.UserWalletRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -30,15 +34,20 @@ public class BookingService {
     private final HotelRepository hotelRepository;
     private final UserWalletRepository walletRepository;
     private final BookingEventPublisher bookingEvents;
+    private final Counter bookingsConfirmed;
 
     public BookingService(BookingRepository bookingRepository,
                           HotelRepository hotelRepository,
                           UserWalletRepository walletRepository,
-                          BookingEventPublisher bookingEvents) {
+                          BookingEventPublisher bookingEvents,
+                          MeterRegistry meterRegistry) {
         this.bookingRepository = bookingRepository;
         this.hotelRepository = hotelRepository;
         this.walletRepository = walletRepository;
         this.bookingEvents = bookingEvents;
+        this.bookingsConfirmed = Counter.builder("smarttrip.bookings.confirmed")
+                .description("Bookings paid with the wallet and committed")
+                .register(meterRegistry);
     }
 
     /**
@@ -66,8 +75,23 @@ public class BookingService {
 
         log.info("Booking {} confirmed: user={} hotel={} nights={} total={} TND remaining={} TND",
                 booking.getBookingRef(), wallet.getUserId(), hotel.getId(), booking.getNights(), totalCost, wallet.getBalance());
+        countAfterCommit();
 
         return new BookingConfirmationResponse(BookingResponse.from(booking), wallet.getBalance());
+    }
+
+    /** Counts the booking only once it is committed (a rolled-back booking never happened). */
+    private void countAfterCommit() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    bookingsConfirmed.increment();
+                }
+            });
+        } else {
+            bookingsConfirmed.increment(); // unit tests: no transaction manager
+        }
     }
 
     @Transactional(readOnly = true)

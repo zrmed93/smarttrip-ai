@@ -1,14 +1,13 @@
 package com.smarttrip.booking.messaging;
 
 import com.smarttrip.booking.entity.OutboxEvent;
+import com.smarttrip.booking.observability.RequestId;
 import com.smarttrip.booking.repository.OutboxEventRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
@@ -23,8 +22,6 @@ import java.util.UUID;
  */
 @Component
 public class OutboxWriter {
-
-    static final String REQUEST_ID_HEADER = "x-request-id";
 
     private static final Logger log = LoggerFactory.getLogger(OutboxWriter.class);
 
@@ -43,25 +40,14 @@ public class OutboxWriter {
     @Transactional(propagation = Propagation.MANDATORY)
     public OutboxEvent append(UUID eventId, String eventType, String routingKey, String aggregateRef, Object payload) {
         Map<String, String> headers = new LinkedHashMap<>();
-        String requestId = currentRequestId();
+        // The relay runs later on a scheduler thread: the request id travels with the row.
+        String requestId = RequestId.current();
         if (requestId != null) {
-            headers.put(REQUEST_ID_HEADER, requestId);
+            headers.put(RequestId.AMQP_HEADER, requestId);
         }
         OutboxEvent row = repository.save(OutboxEvent.pending(eventId, eventType, routingKey, aggregateRef,
                 jsonMapper.writeValueAsString(payload), jsonMapper.writeValueAsString(headers), Instant.now()));
         log.info("Outbox: recorded {} eventId={} bookingRef={} requestId={}", routingKey, eventId, aggregateRef, requestId);
         return row;
-    }
-
-    /**
-     * X-Request-Id set by the gateway. The writer runs on the HTTP request thread, so the request is
-     * available here; it is stored with the event because the relay later runs on a scheduler thread.
-     */
-    private static String currentRequestId() {
-        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attrs) {
-            String id = attrs.getRequest().getHeader("X-Request-Id");
-            return id == null || id.isBlank() ? null : id;
-        }
-        return null;
     }
 }

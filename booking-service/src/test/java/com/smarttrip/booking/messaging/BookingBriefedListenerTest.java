@@ -3,8 +3,10 @@ package com.smarttrip.booking.messaging;
 import com.rabbitmq.client.Channel;
 import com.smarttrip.booking.event.BookingBriefedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
-import com.smarttrip.booking.service.BookingBriefingService;
+import com.smarttrip.booking.observability.RequestId;
 import com.smarttrip.booking.service.BookingBriefingService.Outcome;
+import com.smarttrip.booking.service.BookingBriefingService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import org.junit.jupiter.api.AfterAll;
@@ -13,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.MDC;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.dao.QueryTimeoutException;
@@ -20,7 +23,9 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -40,11 +45,13 @@ class BookingBriefedListenerTest {
     @Mock private Channel channel;
 
     private BookingBriefedListener listener;
+    private SimpleMeterRegistry meterRegistry;
 
     @BeforeEach
     void setUp() {
         Validator validator = VALIDATORS.getValidator();
-        listener = new BookingBriefedListener(briefingService, JsonMapper.builder().build(), validator, 1);
+        meterRegistry = new SimpleMeterRegistry();
+        listener = new BookingBriefedListener(briefingService, JsonMapper.builder().build(), validator, meterRegistry, 1);
     }
 
     @AfterAll
@@ -122,6 +129,62 @@ class BookingBriefedListenerTest {
 
         verify(briefingService, times(2)).applyBriefing(any());
         verify(channel).basicAck(TAG, false);
+    }
+
+    @Test
+    void countsEachOutcomeInEventsConsumed() throws Exception {
+        when(briefingService.applyBriefing(any()))
+                .thenReturn(Outcome.UPDATED)
+                .thenReturn(Outcome.ALREADY_BRIEFED)
+                .thenThrow(new ResourceNotFoundException("Booking", "x"));
+
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+        listener.onMessage(message(validJson(UUID.randomUUID())), channel);
+        listener.onMessage(message("{not json"), channel);
+
+        assertThat(consumed("processed")).isEqualTo(1.0);
+        assertThat(consumed("duplicate")).isEqualTo(1.0);
+        assertThat(consumed("failed")).isEqualTo(1.0);
+        assertThat(consumed("malformed")).isEqualTo(1.0);
+    }
+
+    @Test
+    void processesInsideTheMessageRequestIdAndClearsItAfterwards() throws Exception {
+        AtomicReference<String> seen = new AtomicReference<>();
+        when(briefingService.applyBriefing(any())).thenAnswer(inv -> {
+            seen.set(MDC.get(RequestId.MDC_KEY));
+            return Outcome.UPDATED;
+        });
+        Message message = message(validJson(UUID.randomUUID()));
+        message.getMessageProperties().setHeader(RequestId.AMQP_HEADER, "req-briefed-1");
+
+        listener.onMessage(message, channel);
+
+        assertThat(seen.get()).isEqualTo("req-briefed-1");
+        assertThat(MDC.get(RequestId.MDC_KEY)).isNull();
+    }
+
+    @Test
+    void unsafeRequestIdIsNotPutInTheLogContext() throws Exception {
+        AtomicReference<String> seen = new AtomicReference<>("unset");
+        when(briefingService.applyBriefing(any())).thenAnswer(inv -> {
+            seen.set(MDC.get(RequestId.MDC_KEY));
+            return Outcome.UPDATED;
+        });
+        Message message = message(validJson(UUID.randomUUID()));
+        message.getMessageProperties().setHeader(RequestId.AMQP_HEADER, "x\nFORGED LOG LINE");
+
+        listener.onMessage(message, channel);
+
+        assertThat(seen.get()).isNull();
+        verify(channel).basicAck(TAG, false);
+    }
+
+    private double consumed(String outcome) {
+        var counter = meterRegistry.find("smarttrip.events.consumed")
+                .tags("event", "booking.briefed", "outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     private static String validJson(UUID bookingRef) {

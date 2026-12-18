@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { BOUNDARY_INSTRUCTIONS, sanitizeLine, stripControlChars, wrapUntrusted } from '../common/prompt-guard.js';
 import { APP_CONFIG, type AppConfig } from '../config/app-config.js';
 import { LLM_PROVIDER, type LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { VECTOR_STORE, type PolicyChunkMatch, type VectorStore } from '../vector-store/vector-store.js';
 import { chunkText } from './text-chunker.js';
 import { MAX_EXTRACTED_CHARS, sanitizeExtractedText } from './upload-validation.js';
@@ -53,6 +54,7 @@ export class DocumentsService {
     @Inject(VECTOR_STORE) private readonly vectorStore: VectorStore,
     @Inject(LLM_PROVIDER) private readonly llm: LLMProviderStrategy,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly metrics: MetricsService,
   ) {}
 
   async ingestPdf(filename: string, buffer: Buffer): Promise<UploadResult> {
@@ -72,6 +74,7 @@ export class DocumentsService {
     // Re-uploading the same file replaces its chunks (idempotent ingestion).
     const replacedChunks = await this.vectorStore.replaceDocument(filename, chunks, embeddings);
 
+    this.metrics.observeDocumentIngested(chunks.length);
     this.logger.log(`Ingested "${filename}": ${pages} pages, ${chunks.length} chunks (previously ${replacedChunks})`);
     return {
       filename,
@@ -97,8 +100,21 @@ export class DocumentsService {
    * POLICY_REWRITE_BELOW_SIMILARITY), asks the LLM to rephrase the query in policy wording and searches
    * once more. The better of the two result sets is returned, so the retry can never make results worse.
    * The rewrite is best effort: if the LLM or the second search fails, the first results are returned.
+   * Each search is counted in smarttrip_rag_searches_total{result=hit|rewritten|weak|empty}.
    */
   async searchPolicyWithRewrite(query: string, limit = 4): Promise<PolicySearchResult> {
+    const result = await this.searchWithRewrite(query, limit);
+    const { matches, rewrittenQuery } = result;
+    if (matches.length === 0) this.metrics.observeRagSearch('empty');
+    else {
+      const best = bestSimilarity(matches);
+      const threshold = this.config.rag.rewriteBelowSimilarity;
+      this.metrics.observeRagSearch(rewrittenQuery ? 'rewritten' : threshold > 0 && best < threshold ? 'weak' : 'hit', best);
+    }
+    return result;
+  }
+
+  private async searchWithRewrite(query: string, limit: number): Promise<PolicySearchResult> {
     const first = await this.searchPolicy(query, limit);
     const threshold = this.config.rag.rewriteBelowSimilarity;
     const firstBest = bestSimilarity(first);

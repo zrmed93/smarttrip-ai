@@ -312,6 +312,25 @@ class BookingFlowIT {
         assertThat(new String(dead.getBody(), StandardCharsets.UTF_8)).contains("orphan");
     }
 
+    @Test
+    void echoesTheRequestIdAndExposesPrometheusMetrics() {
+        EntityExchangeResult<JsonNode> response = postBooking(Map.of("userId", 1, "hotelId", 4, "nights", 1), "req-it-metrics");
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED);
+        assertThat(response.getResponseHeaders().getFirst("X-Request-Id")).isEqualTo("req-it-metrics");
+
+        String metrics = http.get().uri("/actuator/prometheus").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).returnResult().getResponseBody();
+
+        // Custom SmartTrip meters, the common application tag and real histogram buckets for p95 panels.
+        assertThat(metrics)
+                .contains("smarttrip_bookings_confirmed_total{application=\"booking-service\"")
+                .contains("smarttrip_outbox_pending{application=\"booking-service\"")
+                .contains("smarttrip_outbox_oldest_pending_age_seconds{application=\"booking-service\"")
+                .contains("smarttrip_outbox_published_total{application=\"booking-service\"")
+                .contains("http_server_requests_seconds_bucket{application=\"booking-service\"");
+    }
+
     private EntityExchangeResult<JsonNode> postBooking(Map<String, Object> body, String requestId) {
         return http.post().uri("/api/core/bookings")
                 .contentType(MediaType.APPLICATION_JSON)

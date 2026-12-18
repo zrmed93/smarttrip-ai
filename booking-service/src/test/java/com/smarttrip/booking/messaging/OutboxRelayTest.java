@@ -4,6 +4,7 @@ import com.smarttrip.booking.config.MessagingProperties;
 import com.smarttrip.booking.config.OutboxProperties;
 import com.smarttrip.booking.entity.OutboxEvent;
 import com.smarttrip.booking.repository.OutboxEventRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -52,12 +53,14 @@ class OutboxRelayTest {
     private OutboxEventRepository repository;
     private RabbitTemplate rabbit;
     private OutboxRelay relay;
+    private SimpleMeterRegistry meterRegistry;
 
     @BeforeEach
     void setUp() {
         repository = mock(OutboxEventRepository.class);
         rabbit = mock(RabbitTemplate.class);
-        relay = new OutboxRelay(repository, rabbit, MESSAGING, PROPS, JsonMapper.builder().build());
+        meterRegistry = new SimpleMeterRegistry();
+        relay = new OutboxRelay(repository, rabbit, MESSAGING, PROPS, JsonMapper.builder().build(), meterRegistry);
     }
 
     @Test
@@ -87,6 +90,8 @@ class OutboxRelayTest {
                 .containsEntry("x-request-id", "req-7")
                 .doesNotContainKey("__TypeId__");
         assertThat(new String(sent.getValue().getBody(), StandardCharsets.UTF_8)).isEqualTo(row.getPayload());
+        assertThat(meterRegistry.get("smarttrip.outbox.published").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get("smarttrip.outbox.publish.failures").counter().count()).isZero();
     }
 
     @Test
@@ -98,6 +103,8 @@ class OutboxRelayTest {
         assertThat(relay.relayBatch()).isZero();
 
         assertFailedOnce(row, "nack: queue full");
+        assertThat(meterRegistry.get("smarttrip.outbox.publish.failures").counter().count()).isEqualTo(1.0);
+        assertThat(meterRegistry.get("smarttrip.outbox.published").counter().count()).isZero();
     }
 
     @Test

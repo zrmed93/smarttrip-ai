@@ -4,8 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { ConsumeMessage } from 'amqplib';
 import { CircuitOpenError } from '../common/circuit-breaker.js';
+import { currentRequestId } from '../common/request-context.js';
 import { loadConfig } from '../config/app-config.js';
 import type { LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import type { AmqpConnection } from './amqp-connection.service.js';
 import { BookingConfirmedConsumer } from './booking-confirmed.consumer.js';
 import type { BookingEventsPublisher } from './booking-events.publisher.js';
@@ -16,17 +18,21 @@ import type { ProcessedEventsStore } from './processed-events.store.js';
 class Harness {
   readonly processed = new Set<string>();
   readonly published: Array<{ bookingRef: string; briefing: string; sourceEventId?: string | null }> = [];
+  readonly publishedRequestIds: Array<string | undefined> = [];
   readonly acks: ConsumeMessage[] = [];
   readonly nacks: Array<{ msg: ConsumeMessage; allUpTo?: boolean; requeue?: boolean }> = [];
   llmCalls = 0;
   llmFailures = 0;
   publishFailures = 0;
   llmError: Error | undefined;
+  /** currentRequestId() seen inside the LLM call (log lines there carry it). */
+  requestIdInLlm: string | undefined;
 
   readonly llm = {
     name: 'fake',
     generateText: async () => {
       this.llmCalls++;
+      this.requestIdInLlm = currentRequestId();
       if (this.llmError) throw this.llmError;
       if (this.llmFailures-- > 0) throw new Error('LLM unavailable');
       return '### Packing list\n- Sunscreen';
@@ -34,9 +40,10 @@ class Harness {
   } as unknown as LLMProviderStrategy;
 
   readonly publisher = {
-    publishBookingBriefed: async (data: { bookingRef: string; briefing: string; sourceEventId?: string | null }) => {
+    publishBookingBriefed: async (data: { bookingRef: string; briefing: string; sourceEventId?: string | null }, requestId?: string) => {
       if (this.publishFailures-- > 0) throw new Error('broker down');
       this.published.push(data);
+      this.publishedRequestIds.push(requestId);
       return { eventId: randomUUID(), ...data };
     },
   } as unknown as BookingEventsPublisher;
@@ -56,18 +63,25 @@ class Harness {
   };
 
   readonly consumer: BookingConfirmedConsumer;
+  readonly metrics = new MetricsService();
 
   constructor() {
     const config = loadConfig({});
     const amqp = { register: () => undefined } as unknown as AmqpConnection;
     const briefing = new BriefingService(this.llm, this.publisher, this.store);
-    this.consumer = new BookingConfirmedConsumer(config, briefing, amqp);
+    this.consumer = new BookingConfirmedConsumer(config, briefing, amqp, this.metrics);
   }
 
-  deliver(body: unknown): Promise<void> {
+  deliver(body: unknown, headers: Record<string, unknown> = {}): Promise<void> {
     const content = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
-    const msg = { content, fields: {}, properties: { messageId: 'm-1', headers: {} } } as unknown as ConsumeMessage;
+    const msg = { content, fields: {}, properties: { messageId: 'm-1', headers } } as unknown as ConsumeMessage;
     return this.consumer.onMessage(this.channel, msg);
+  }
+
+  /** smarttrip_events_consumed_total{event="booking.confirmed"} by outcome. */
+  async consumed(): Promise<Record<string, number>> {
+    const metric = await this.metrics.registry.getSingleMetric('smarttrip_events_consumed_total')!.get();
+    return Object.fromEntries(metric.values.map((v) => [String(v.labels['outcome']), v.value]));
   }
 }
 
@@ -171,6 +185,46 @@ describe('BookingConfirmedConsumer + BriefingService', () => {
     assert.equal(h.acks.length, 0);
     assert.equal(h.nacks.length, 1);
     assert.equal(h.nacks[0]!.requeue, false);
+  });
+});
+
+describe('BookingConfirmedConsumer observability', () => {
+  let h: Harness;
+  beforeEach(() => {
+    h = new Harness();
+  });
+
+  it('counts processed, duplicate and malformed deliveries', async () => {
+    const event = validEvent();
+    await h.deliver(event);
+    await h.deliver(event);
+    await h.deliver('{not json');
+    await h.deliver({ eventId: 'not-a-uuid' });
+
+    assert.deepEqual(await h.consumed(), { processed: 1, duplicate: 1, malformed: 2 });
+  });
+
+  it('counts a dead-lettered processing failure as failed', async () => {
+    h.llmError = new CircuitOpenError('gemini', 30_000);
+    await h.deliver(validEvent());
+
+    assert.deepEqual(await h.consumed(), { failed: 1 });
+  });
+
+  it('processes the message inside its x-request-id and forwards it on booking.briefed', async () => {
+    await h.deliver(validEvent(), { 'x-request-id': 'req-123' });
+
+    assert.equal(h.requestIdInLlm, 'req-123');
+    assert.deepEqual(h.publishedRequestIds, ['req-123']);
+    assert.equal(currentRequestId(), undefined); // the context does not leak past the message
+  });
+
+  it('drops an unsafe x-request-id (log/header injection) instead of propagating it', async () => {
+    await h.deliver(validEvent(), { 'x-request-id': 'evil\nFAKE LOG LINE' });
+
+    assert.equal(h.requestIdInLlm, undefined);
+    assert.deepEqual(h.publishedRequestIds, [undefined]);
+    assert.equal(h.acks.length, 1);
   });
 });
 

@@ -42,6 +42,12 @@ spec:
       app.kubernetes.io/name: rabbitmq
   template:
     metadata:
+      annotations:
+        # Scrape hints for a Prometheus using the common kubernetes-pods job (no Prometheus is deployed here).
+        # The endpoint is cluster-internal: the ingress only routes /api/* and /.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "15692"
+        prometheus.io/path: "/metrics"
       labels:
         app.kubernetes.io/name: rabbitmq
         app.kubernetes.io/component: message-broker
@@ -57,6 +63,8 @@ spec:
               containerPort: 5672
             - name: management
               containerPort: 15672
+            - name: prometheus # rabbitmq_prometheus plugin; /metrics/detailed?family=queue_coarse_metrics for per-queue depth
+              containerPort: 15692
           env:
             - name: RABBITMQ_DEFAULT_USER
               valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: RABBITMQ_USER } }

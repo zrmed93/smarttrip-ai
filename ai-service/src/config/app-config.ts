@@ -8,6 +8,9 @@ import type { BreakerSettings } from '../common/circuit-breaker.js';
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   CORS_ALLOWED_ORIGINS: z.string().default('http://localhost:4200'),
+  // Log lines: "text" (Nest's console format) or "json" (one object per line, for a log collector).
+  // Both carry the current X-Request-Id.
+  LOG_FORMAT: z.enum(['text', 'json']).default('text'),
 
   // LLM provider strategy: "gemini" (default) or "mock". When "gemini" is requested
   // but no API key is set, the service falls back to the mock provider with a warning.
@@ -91,6 +94,7 @@ const envSchema = z.object({
 export type AppConfig = {
   port: number;
   corsOrigins: string[];
+  logFormat: 'text' | 'json';
   llm: {
     provider: 'gemini' | 'mock';
     apiKey: string | undefined;
@@ -157,6 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   return {
     port: e.PORT,
+    logFormat: e.LOG_FORMAT,
     corsOrigins: e.CORS_ALLOWED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean),
     llm: {
       provider: e.LLM_PROVIDER,

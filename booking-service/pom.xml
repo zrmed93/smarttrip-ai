@@ -45,6 +45,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- /actuator/prometheus: HTTP, JVM, HikariCP, RabbitMQ and SmartTrip metrics for Prometheus -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <!-- OpenAPI 3 spec + Swagger UI generated from the controllers/DTOs -->
         <dependency>
             <groupId>org.springdoc</groupId>

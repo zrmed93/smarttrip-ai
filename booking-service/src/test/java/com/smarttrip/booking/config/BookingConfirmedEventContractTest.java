@@ -6,6 +6,7 @@ import com.smarttrip.booking.messaging.BookingEventPublisher;
 import com.smarttrip.booking.messaging.OutboxRelay;
 import com.smarttrip.booking.messaging.OutboxWriter;
 import com.smarttrip.booking.repository.OutboxEventRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.skyscreamer.jsonassert.JSONAssert;
@@ -118,6 +119,6 @@ class BookingConfirmedEventContractTest {
         assertThat(row.getValue().getRoutingKey()).isEqualTo("booking.confirmed");
         assertThat(row.getValue().getAggregateRef()).isEqualTo(event.bookingRef().toString());
 
-        return new OutboxRelay(repository, mock(RabbitTemplate.class), PROPS, OUTBOX, jsonMapper).toMessage(row.getValue());
+        return new OutboxRelay(repository, mock(RabbitTemplate.class), PROPS, OUTBOX, jsonMapper, new SimpleMeterRegistry()).toMessage(row.getValue());
     }
 }

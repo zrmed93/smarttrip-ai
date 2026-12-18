@@ -11,9 +11,10 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• /k8s: Kubernetes manifests (kustomize; StatefulSets for postgres/rabbitmq, Deployments + probes, ingress-nginx replacing the gateway). Render with kubectl kustomize --load-restrictor LoadRestrictionsNone k8s (the postgres-init ConfigMap is generated from /db).
 	• /sample-docs: Corporate_Travel_Policy_2026.pdf, the demo policy for RAG
 	• Vector store (swappable, VECTOR_STORE=pgvector|qdrant): RAG embeddings of travel-policy chunks are owned by ai-service. Default pgvector = table document_chunks in ai_db; optional qdrant = collection policy_chunks in Qdrant (polyglot persistence) via @qdrant/js-client-rest
+	• /observability: Prometheus scrape config + alert rules, Grafana provisioning + the "SmartTrip overview" dashboard
 	• /gateway: Nginx reverse proxy (API Gateway pattern) routing /api/ai/* -> ai-service and /api/core/* -> booking-service
 • Infrastructure (docker-compose.yml):
-	• postgres (pgvector/pgvector:pg16), rabbitmq (rabbitmq:3-management-alpine on 5672 & 15672), qdrant (qdrant/qdrant on 6333 & 6334, optional compose profile "qdrant"), booking-service, ai-service, frontend, gateway.
+	• postgres (pgvector/pgvector:pg16), rabbitmq (rabbitmq:3-management-alpine on 5672 & 15672), qdrant (qdrant/qdrant on 6333 & 6334, optional compose profile "qdrant"), booking-service, ai-service, frontend, gateway, prometheus (9090) and grafana (3001) (optional compose profile "observability").
 • Constraints:
 	• Do NOT add Redis, Kafka, or Python.
 	• Do NOT build authentication/login flows; use a pre-seeded demo user (userId = 1, Ahmed Ben Ali, balance 1500.00 TND).
@@ -88,6 +89,8 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Observability:
 	• Log eventId and bookingRef on every publish/consume line. Propagate X-Request-Id from the gateway through services and into AMQP headers when present (booking-service stores it in outbox_events.headers, because the relay runs off the request thread).
 	• Every service exposes a health endpoint used by docker-compose healthchecks; health reports dependency status (DB, RabbitMQ).
+	• Request id: the gateway keeps a safe X-Request-Id ([A-Za-z0-9._:-]{1,128}) or generates one. booking-service keeps it in the MDC (RequestIdFilter, RequestId.scope in AMQP listeners; printed by logging.pattern.correlation). ai-service keeps it in AsyncLocalStorage (src/common/request-context.ts, runWithRequestId in consumers; RequestAwareLogger prints it). Outbound HTTP calls forward it. New consumers run inside the message's x-request-id. Unsafe ids are dropped, never logged.
+	• Metrics (Prometheus): booking-service /actuator/prometheus (Micrometer), ai-service /metrics (prom-client MetricsService, outside the /api/ai prefix). Neither is routed by the gateway or the ingress. Shared names across services (http_server_requests_seconds, smarttrip_events_consumed_total{event, outcome=processed|duplicate|malformed|failed}); domain metrics are smarttrip_*. Labels are bounded: route templates and fixed enums, never ids, URLs or user text. A new consumer counts its outcomes; a new outbound dependency gets http_client_requests_seconds and a breaker. Dashboard and alert rules live in /observability (compose profile "observability").
 • Configuration:
 	• 12-factor: all config via environment variables with sane local defaults. No secrets in the repo; keep .env.example in sync when adding a variable.
 • Testing:

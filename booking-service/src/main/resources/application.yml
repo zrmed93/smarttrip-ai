@@ -73,6 +73,12 @@ smarttrip:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:4200}
 
 logging:
+  pattern:
+    # Inserted into Spring Boot's console pattern: the X-Request-Id of the request or message being
+    # handled (MDC "requestId", set by RequestIdFilter and the AMQP listeners), e.g. [req=7f3c...].
+    correlation: "[req=%X{requestId:-}] "
+  # JSON logs for a log collector: LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs (or logstash). The MDC
+  # requestId becomes a field of every line.
   level:
     com.smarttrip.booking: ${LOG_LEVEL:INFO}
     # Uncomment while debugging:
@@ -94,7 +100,9 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # prometheus: scraped by Prometheus on the internal network. Like the rest of /actuator it is
+        # not routed by the gateway or the ingress (they only forward /api/core/*).
+        include: health,info,prometheus
   endpoint:
     health:
       probes:
@@ -102,3 +110,11 @@ management:
       # Shows db, rabbit and outbox (pending, oldestPendingAgeSeconds). /actuator is not routed by the
       # gateway or the ingress, so this is only reachable inside the network.
       show-details: always
+  metrics:
+    tags:
+      # Every series carries application="booking-service" (ai-service sets application="ai-service").
+      application: ${spring.application.name}
+    distribution:
+      # Real histogram buckets, so Grafana can compute p95 latency with histogram_quantile().
+      percentiles-histogram:
+        "[http.server.requests]": true

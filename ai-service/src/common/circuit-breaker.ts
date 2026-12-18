@@ -119,6 +119,8 @@ export class DependencyBreaker {
     readonly name: string,
     readonly settings: BreakerSettings,
     isFailure: (error: unknown) => boolean = isDependencyFailure,
+    /** Called on every transition (metrics: circuit_breaker_transitions_total). */
+    private readonly onStateChange: (state: BreakerState) => void = () => undefined,
   ) {
     this.logger = new Logger(`CircuitBreaker:${name}`);
     // The action is a thunk, so one breaker guards every operation of the dependency.
@@ -143,9 +145,16 @@ export class DependencyBreaker {
         `state -> OPEN (${failures}/${calls} calls failed in the last ${settings.rollingWindowMs}ms); ` +
           `failing fast for ${settings.resetTimeoutMs}ms`,
       );
+      this.onStateChange('OPEN');
     });
-    this.breaker.on('halfOpen', () => this.logger.log('state -> HALF_OPEN (next call is a trial)'));
-    this.breaker.on('close', () => this.logger.log('state -> CLOSED (dependency recovered)'));
+    this.breaker.on('halfOpen', () => {
+      this.logger.log('state -> HALF_OPEN (next call is a trial)');
+      this.onStateChange('HALF_OPEN');
+    });
+    this.breaker.on('close', () => {
+      this.logger.log('state -> CLOSED (dependency recovered)');
+      this.onStateChange('CLOSED');
+    });
   }
 
   /**

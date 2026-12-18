@@ -12,6 +12,7 @@ import {
 } from 'ai';
 import { CircuitOpenError, isTimeout, type DependencyBreaker } from '../common/circuit-breaker.js';
 import type { AppConfig } from '../config/app-config.js';
+import type { LlmObserver, LlmOperation, LlmOutcome, LlmTokenUsage } from '../metrics/metrics.service.js';
 import { FallbackMockProvider } from './fallback-mock.provider.js';
 import type {
   ChatStreamRequest,
@@ -39,6 +40,9 @@ export interface GeminiModels {
  *  - generateText       -> rejects (the briefing worker retries, then dead-letters as before)
  *  - embed              -> rejects with CircuitOpenError (HTTP 503). Never mock vectors: they
  *                          would be written to, or searched against, the real RAG store.
+ *
+ * Each call is reported to the LlmObserver (smarttrip_llm_* metrics): latency, outcome
+ * (success / error / fallback / circuit_open) and token usage.
  */
 export class GeminiProvider implements LLMProviderStrategy {
   private readonly logger = new Logger(GeminiProvider.name);
@@ -50,6 +54,7 @@ export class GeminiProvider implements LLMProviderStrategy {
     private readonly config: AppConfig['llm'],
     private readonly breaker: DependencyBreaker,
     models?: GeminiModels,
+    private readonly observer: LlmObserver = { observeLlmCall: () => undefined },
   ) {
     if (!models && !config.apiKey) throw new Error('GeminiProvider requires GEMINI_API_KEY');
     if (models) {
@@ -81,6 +86,8 @@ export class GeminiProvider implements LLMProviderStrategy {
     const { instructions, messages, tools, maxSteps } = request;
     const totalMs = this.config.timeoutMs * maxSteps;
     let stream: ReadableStream<UIMessageChunk> | undefined;
+    const started = performance.now();
+    let usage: LlmTokenUsage | undefined;
 
     // The breaker samples the whole streamed turn: the promise settles when the stream ends.
     // DependencyBreaker invokes the thunk synchronously when it admits the call, so `stream`
@@ -94,6 +101,7 @@ export class GeminiProvider implements LLMProviderStrategy {
               if (settled) return;
               settled = true;
               clearTimeout(guard);
+              this.observe('chat', started, error === undefined ? 'success' : 'error', usage);
               if (error === undefined) resolve();
               else reject(error);
             };
@@ -114,7 +122,10 @@ export class GeminiProvider implements LLMProviderStrategy {
                 this.logger.error(`streamText failed: ${describe(error)}`);
                 settle(error);
               },
-              onFinish: () => settle(),
+              onFinish: (event) => {
+                usage = event.totalUsage;
+                settle();
+              },
               // Timeouts end the stream through onAbort: they count as failures, other aborts do not.
               onAbort: ({ reason }) => settle(isTimeout(reason) ? reason : undefined),
             });
@@ -126,6 +137,7 @@ export class GeminiProvider implements LLMProviderStrategy {
       .catch(() => undefined); // outcome already logged; it only feeds the breaker
 
     if (stream) return stream;
+    this.observe('chat', started, 'circuit_open');
     this.logger.warn('Gemini circuit open: answering chat with FallbackMockProvider');
     return this.offline.streamChat(request);
   }
@@ -138,8 +150,9 @@ export class GeminiProvider implements LLMProviderStrategy {
     schemaDescription,
     fallback,
   }: StructuredRequest<T>): Promise<T> {
+    const started = performance.now();
     try {
-      const { object } = await this.breaker.execute(() =>
+      const { object, usage } = await this.breaker.execute(() =>
         generateObject({
           model: this.models.chat,
           instructions,
@@ -151,8 +164,10 @@ export class GeminiProvider implements LLMProviderStrategy {
           timeout: this.config.timeoutMs,
         }),
       );
+      this.observe('structured', started, 'success', usage);
       return object as T;
     } catch (error) {
+      this.observe('structured', started, error instanceof CircuitOpenError ? 'circuit_open' : 'fallback');
       // Degrade instead of breaking the user flow: the fallback is computed by business logic from real data.
       this.logger.warn(
         error instanceof CircuitOpenError
@@ -164,38 +179,63 @@ export class GeminiProvider implements LLMProviderStrategy {
   }
 
   async generateText({ instructions, prompt }: TextRequest): Promise<string> {
-    const { text } = await this.breaker.execute(() =>
-      generateText({
-        model: this.models.chat,
-        instructions,
-        prompt,
-        ...this.generationOptions,
-        timeout: this.config.timeoutMs,
-      }),
+    const { text } = await this.measure('text', () =>
+      this.breaker.execute(() =>
+        generateText({
+          model: this.models.chat,
+          instructions,
+          prompt,
+          ...this.generationOptions,
+          timeout: this.config.timeoutMs,
+        }),
+      ),
+      (result) => result.usage,
     );
     return text.trim();
   }
 
   async embed(values: string[], purpose: EmbeddingPurpose): Promise<number[][]> {
     if (values.length === 0) return [];
-    const { embeddings } = await this.breaker.execute(() =>
-      embedMany({
-        model: this.models.embedding,
-        values,
-        maxParallelCalls: 2,
-        maxRetries: this.config.maxRetries,
-        // A chat query is one short text; a policy upload may span several batched requests.
-        abortSignal: AbortSignal.timeout(purpose === 'query' ? this.config.timeoutMs : this.config.timeoutMs * 4),
-        providerOptions: {
-          google: {
-            outputDimensionality: this.config.embeddingDimensions,
-            taskType: purpose === 'document' ? 'RETRIEVAL_DOCUMENT' : 'RETRIEVAL_QUERY',
-          },
-        },
-      }),
+    const { embeddings } = await this.measure(
+      'embed',
+      () =>
+        this.breaker.execute(() =>
+          embedMany({
+            model: this.models.embedding,
+            values,
+            maxParallelCalls: 2,
+            maxRetries: this.config.maxRetries,
+            // A chat query is one short text; a policy upload may span several batched requests.
+            abortSignal: AbortSignal.timeout(purpose === 'query' ? this.config.timeoutMs : this.config.timeoutMs * 4),
+            providerOptions: {
+              google: {
+                outputDimensionality: this.config.embeddingDimensions,
+                taskType: purpose === 'document' ? 'RETRIEVAL_DOCUMENT' : 'RETRIEVAL_QUERY',
+              },
+            },
+          }),
+        ),
+      (result) => ({ inputTokens: result.usage.tokens }),
     );
     // Truncated Matryoshka embeddings are not unit-length: re-normalise for cosine search.
     return embeddings.map(normalize);
+  }
+
+  /** Runs a call and reports it: success with its token usage, or error / circuit_open (the error is rethrown). */
+  private async measure<R>(operation: LlmOperation, call: () => Promise<R>, usageOf: (result: R) => LlmTokenUsage): Promise<R> {
+    const started = performance.now();
+    try {
+      const result = await call();
+      this.observe(operation, started, 'success', usageOf(result));
+      return result;
+    } catch (error) {
+      this.observe(operation, started, error instanceof CircuitOpenError ? 'circuit_open' : 'error');
+      throw error;
+    }
+  }
+
+  private observe(operation: LlmOperation, started: number, outcome: LlmOutcome, usage?: LlmTokenUsage): void {
+    this.observer.observeLlmCall(operation, outcome, (performance.now() - started) / 1000, usage);
   }
 }
 

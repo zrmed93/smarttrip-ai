@@ -212,6 +212,23 @@ In the RabbitMQ dashboard (http://localhost:15672 → *Queues*), look at:
 - `smarttrip.booking.briefed`: ai-service → booking-service
 - `smarttrip.dlq`: failed messages (should stay at 0)
 
+**Follow one booking across both services.** Every response carries an `X-Request-Id` header (open DevTools → Network → the `bookings` request → Response headers). Every log line handled for that request carries it too, as `[req=…]`, including the AMQP hops:
+
+```bash
+docker compose logs booking-service ai-service | grep <the X-Request-Id>
+```
+
+### 6. Metrics and dashboard (optional)
+
+```bash
+docker compose --profile observability up -d
+```
+
+- **Grafana**: http://localhost:3001. The home dashboard is *SmartTrip overview*: bookings, outbox backlog, DLQ depth, circuit breakers, HTTP latency, Gemini calls and tokens, RAG results, queues. Anonymous access is read-only; log in as `admin` / `admin` (or `GRAFANA_ADMIN_PASSWORD`) to edit.
+- **Prometheus**: http://localhost:9090. *Status → Targets* should list booking-service, ai-service, rabbitmq and rabbitmq-queues as UP. *Alerts* lists the alert rules.
+
+Panels for Gemini calls, RAG and events stay empty until the first chat or booking after a restart.
+
 ---
 
 ## Stopping and resetting
@@ -250,6 +267,9 @@ Something else uses port 80 (IIS, Skype, another web server). Add `GATEWAY_PORT=
 
 **Other port conflicts (5433, 5672, 15672, 8080, 3000)**
 Change the matching variable in `.env`: `POSTGRES_HOST_PORT`, `BOOKING_SERVICE_HOST_PORT`, `AI_SERVICE_HOST_PORT`. Or stop the program that uses the port.
+
+**502 Bad Gateway right after rebuilding one service**
+Nginx resolves the service addresses when the gateway starts, and a rebuilt container can get a new IP. Recreate the gateway: `docker compose up -d --force-recreate gateway`.
 
 **`database "booking_db" does not exist`, or `password authentication failed`**
 Your Postgres volume was created by an older version of the project, or with different passwords. Reset it (this deletes local data):

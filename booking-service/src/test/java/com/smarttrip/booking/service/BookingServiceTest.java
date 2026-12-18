@@ -12,12 +12,14 @@ import com.smarttrip.booking.messaging.BookingEventPublisher;
 import com.smarttrip.booking.repository.BookingRepository;
 import com.smarttrip.booking.repository.HotelRepository;
 import com.smarttrip.booking.repository.UserWalletRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -39,6 +41,7 @@ class BookingServiceTest {
     @Mock private HotelRepository hotelRepository;
     @Mock private UserWalletRepository walletRepository;
     @Mock private BookingEventPublisher bookingEvents;
+    @Spy private SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
 
     @InjectMocks private BookingService bookingService;
 
@@ -80,6 +83,7 @@ class BookingServiceTest {
         assertThat(event.getValue().totalCost()).isEqualByComparingTo("480.00");
         assertThat(event.getValue().travellerName()).isEqualTo("Ahmed Ben Ali");
         assertThat(event.getValue().confirmedAt()).isNotNull();
+        assertThat(meterRegistry.get("smarttrip.bookings.confirmed").counter().count()).isEqualTo(1.0);
     }
 
     @Test
@@ -94,6 +98,7 @@ class BookingServiceTest {
         assertThat(wallet.getBalance()).isEqualByComparingTo("1500.00");
         verify(bookingRepository, never()).save(any());
         verifyNoInteractions(bookingEvents);
+        assertThat(meterRegistry.get("smarttrip.bookings.confirmed").counter().count()).isZero();
     }
 
     @Test

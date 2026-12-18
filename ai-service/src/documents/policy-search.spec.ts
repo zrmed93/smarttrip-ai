@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { BOUNDARY_INSTRUCTIONS } from '../common/prompt-guard.js';
 import { loadConfig } from '../config/app-config.js';
 import type { LLMProviderStrategy, StructuredRequest } from '../llm/llm-provider.strategy.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import type { VectorStore } from '../vector-store/vector-store.js';
 import { DocumentsService, type PolicyMatch } from './documents.service.js';
 
@@ -47,7 +48,7 @@ function setup(options: {
   } as unknown as VectorStore;
 
   const config = loadConfig(options.threshold === undefined ? {} : { POLICY_REWRITE_BELOW_SIMILARITY: options.threshold });
-  return { service: new DocumentsService(vectorStore, llm, config), embedded, rewriteRequests };
+  return { service: new DocumentsService(vectorStore, llm, config, new MetricsService()), embedded, rewriteRequests };
 }
 
 describe('policy search with query rewrite (corrective retrieval)', () => {

@@ -3,9 +3,12 @@ import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
+import { RequestAwareLogger } from './common/request-aware.logger.js';
+import { REQUEST_ID_HEADER, requestIdMiddleware } from './common/request-context.js';
 import { applySecurityMiddleware } from './common/security.js';
 import { UpstreamErrorFilter } from './common/upstream-error.filter.js';
-import { APP_CONFIG, type AppConfig } from './config/app-config.js';
+import { APP_CONFIG, loadConfig, type AppConfig } from './config/app-config.js';
+import { METRICS_PATH, MetricsService } from './metrics/metrics.service.js';
 
 // Local development: load ai-service/.env when present (Docker passes real env vars instead).
 try {
@@ -15,16 +18,23 @@ try {
 }
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false });
+  // Every log line carries the current X-Request-Id; LOG_FORMAT=json for one JSON object per line.
+  const logger = new RequestAwareLogger(loadConfig().logFormat);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { logger });
   const config = app.get<AppConfig>(APP_CONFIG);
+
+  // Observability first, so the request id and the timing cover everything below (security, routes, errors).
+  app.use(requestIdMiddleware);
+  app.use(app.get(MetricsService).httpMiddleware());
 
   // Helmet headers + bounded JSON bodies (OWASP A05). Applies even when ai-service is called
   // directly instead of through the gateway.
   applySecurityMiddleware(app);
   // Every route lives under /api/ai so the Nginx gateway can proxy /api/ai/* untouched.
-  app.setGlobalPrefix('api/ai');
+  // /metrics stays outside it: Prometheus scrapes it internally, the gateway never routes it.
+  app.setGlobalPrefix('api/ai', { exclude: [METRICS_PATH.slice(1)] });
   app.useGlobalFilters(new UpstreamErrorFilter());
-  app.enableCors({ origin: config.corsOrigins, exposedHeaders: ['X-LLM-Provider'] });
+  app.enableCors({ origin: config.corsOrigins, exposedHeaders: ['X-LLM-Provider', REQUEST_ID_HEADER] });
   app.enableShutdownHooks();
 
   await app.listen(config.port, '0.0.0.0');

@@ -1,0 +1,59 @@
+# Alerting rules, evaluated by Prometheus and listed on http://localhost:9090/alerts.
+# No Alertmanager is deployed: these are signals to look at, not notifications.
+groups:
+  - name: smarttrip
+    rules:
+      - alert: ServiceDown
+        expr: up{job=~"booking-service|ai-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} is not answering its metrics scrape"
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: sum(rabbitmq_detailed_queue_messages{queue="smarttrip.dlq"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} message(s) in smarttrip.dlq"
+          description: "An event was malformed or failed after its retries. Inspect it in the RabbitMQ UI (http://localhost:15672)."
+
+      - alert: CircuitBreakerOpen
+        expr: circuit_breaker_state == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ai-service circuit breaker {{ $labels.name }} is OPEN"
+          description: "Calls to {{ $labels.name }} fail fast; chat and itinerary run on their fallbacks."
+
+      - alert: OutboxBacklogStuck
+        expr: max(smarttrip_outbox_oldest_pending_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest unpublished outbox event is {{ $value | humanizeDuration }} old"
+          description: "booking.confirmed events are not reaching RabbitMQ (broker down, or publishes nacked/returned)."
+
+      - alert: LlmMostlyDegraded
+        expr: |
+          sum(rate(smarttrip_llm_requests_total{outcome=~"error|fallback|circuit_open"}[5m]))
+            / sum(rate(smarttrip_llm_requests_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than half of the LLM calls fail or degrade to fallbacks"
+
+      - alert: HighServerErrorRate
+        expr: |
+          sum by (application) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+            / sum by (application) (rate(http_server_requests_seconds_count[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }}: more than 5% of requests answer 5xx"

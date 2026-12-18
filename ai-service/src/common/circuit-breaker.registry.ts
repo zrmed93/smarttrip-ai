@@ -1,5 +1,7 @@
 import { Global, Injectable, Module, type OnModuleDestroy } from '@nestjs/common';
-import { DependencyBreaker, type BreakerSettings, type BreakerSnapshot } from './circuit-breaker.js';
+import { DependencyBreaker, isDependencyFailure, type BreakerSettings, type BreakerSnapshot, type BreakerState } from './circuit-breaker.js';
+
+export type BreakerStateListener = (name: string, state: BreakerState) => void;
 
 /** Well-known breaker names (also the keys of /api/ai/health "circuitBreakers"). */
 export const GEMINI_BREAKER = 'gemini';
@@ -12,14 +14,22 @@ export const BOOKING_SERVICE_BREAKER = 'booking-service';
 @Injectable()
 export class CircuitBreakerRegistry implements OnModuleDestroy {
   private readonly breakers = new Map<string, DependencyBreaker>();
+  private readonly listeners: BreakerStateListener[] = [];
 
   register(name: string, settings: BreakerSettings): DependencyBreaker {
     let breaker = this.breakers.get(name);
     if (!breaker) {
-      breaker = new DependencyBreaker(name, settings);
+      breaker = new DependencyBreaker(name, settings, isDependencyFailure, (state) => {
+        for (const listener of this.listeners) listener(name, state);
+      });
       this.breakers.set(name, breaker);
     }
     return breaker;
+  }
+
+  /** Notified of every breaker's transitions, including breakers registered later (MetricsService). */
+  onStateChange(listener: BreakerStateListener): void {
+    this.listeners.push(listener);
   }
 
   snapshots(): Record<string, BreakerSnapshot> {

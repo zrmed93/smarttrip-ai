@@ -5,6 +5,7 @@ import { ForbiddenException } from '@nestjs/common';
 import { CircuitBreakerRegistry } from '../common/circuit-breaker.registry.js';
 import { loadConfig } from '../config/app-config.js';
 import { BookingClientService } from '../booking-client/booking-client.service.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import type { DocumentsService } from '../documents/documents.service.js';
 import type { ChatStreamRequest, LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
 import {
@@ -103,7 +104,7 @@ describe('travel tools least privilege (OWASP LLM06)', () => {
     }) as typeof fetch;
     const registry = new CircuitBreakerRegistry();
     try {
-      const client = new BookingClientService(loadConfig({}), registry);
+      const client = new BookingClientService(loadConfig({}), registry, new MetricsService());
       const tools = createTravelTools({ documents: {} as DocumentsService, bookingClient: client, userId: 1 });
       const opts = { toolCallId: 't', messages: [], context: {} } as never;
 

@@ -42,6 +42,12 @@ spec:
       app.kubernetes.io/name: ai-service
   template:
     metadata:
+      annotations:
+        # Scrape hints for a Prometheus using the common kubernetes-pods job (no Prometheus is deployed here).
+        # The endpoint is cluster-internal: the ingress only routes /api/* and /.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/metrics"
       labels:
         app.kubernetes.io/name: ai-service
         app.kubernetes.io/component: ai-api

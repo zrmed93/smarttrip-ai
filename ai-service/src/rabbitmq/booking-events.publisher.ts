@@ -1,7 +1,9 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { AMQP_REQUEST_ID_HEADER } from '../common/request-context.js';
 import { APP_CONFIG, type AppConfig } from '../config/app-config.js';
+import { MetricsService } from '../metrics/metrics.service.js';
 import { AmqpConnection } from './amqp-connection.service.js';
 
 /**
@@ -26,6 +28,7 @@ export class BookingEventsPublisher {
   constructor(
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly amqp: AmqpConnection,
+    private readonly metrics: MetricsService,
   ) {
     // The producer declares the consumer's queue too (same arguments as booking-service), so an
     // event published before booking-service has ever started is queued instead of returned.
@@ -40,8 +43,9 @@ export class BookingEventsPublisher {
     await this.amqp.publish(this.config.rabbitmq.bookingBriefed.routingKey, event, {
       messageId: event.eventId,
       eventType: 'BookingBriefed',
-      headers: requestId ? { 'x-request-id': requestId } : undefined,
+      headers: requestId ? { [AMQP_REQUEST_ID_HEADER]: requestId } : undefined,
     });
+    this.metrics.observeEventPublished(this.config.rabbitmq.bookingBriefed.routingKey);
     this.logger.log(
       `Published ${this.config.rabbitmq.bookingBriefed.routingKey} eventId=${event.eventId} bookingRef=${event.bookingRef} sourceEventId=${event.sourceEventId ?? '-'}`,
     );

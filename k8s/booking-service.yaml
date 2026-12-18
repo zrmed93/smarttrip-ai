@@ -39,6 +39,12 @@ spec:
       app.kubernetes.io/name: booking-service
   template:
     metadata:
+      annotations:
+        # Scrape hints for a Prometheus using the common kubernetes-pods job (no Prometheus is deployed here).
+        # The endpoint is cluster-internal: the ingress only routes /api/* and /.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/actuator/prometheus"
       labels:
         app.kubernetes.io/name: booking-service
         app.kubernetes.io/component: core-api

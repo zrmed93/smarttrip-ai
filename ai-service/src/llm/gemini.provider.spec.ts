@@ -6,6 +6,7 @@ import { MockEmbeddingModelV4, MockLanguageModelV4, convertReadableStreamToArray
 import { z } from 'zod';
 import { CircuitOpenError, DependencyBreaker } from '../common/circuit-breaker.js';
 import { loadConfig } from '../config/app-config.js';
+import type { LlmObserver, LlmOperation, LlmOutcome } from '../metrics/metrics.service.js';
 import { GeminiProvider } from './gemini.provider.js';
 
 const outage = () =>
@@ -21,7 +22,7 @@ const schema = z.object({ answer: z.string() });
 const structured = { instructions: 'i', prompt: 'p', schema, schemaName: 'T', fallback: () => ({ answer: 'fallback' }) };
 
 /** GeminiProvider over AI SDK mock models that always fail with 503 (no network). */
-function setup() {
+function setup(observer?: LlmObserver) {
   const config = { ...loadConfig({}).llm, maxRetries: 0, timeoutMs: 2000 };
   const breaker = new DependencyBreaker('gemini', {
     volumeThreshold: 2,
@@ -42,7 +43,7 @@ function setup() {
       throw outage();
     },
   });
-  const provider = new GeminiProvider(config, breaker, { chat, embedding });
+  const provider = new GeminiProvider(config, breaker, { chat, embedding }, observer);
   return { provider, breaker, chat, embedding };
 }
 
@@ -117,5 +118,30 @@ describe('GeminiProvider circuit breaker', () => {
     }
     assert.equal(s.chat.doStreamCalls.length, 2);
     assert.equal(s.breaker.state, 'OPEN');
+  });
+});
+
+describe('GeminiProvider metrics', () => {
+  it('reports each call with its operation and outcome (fallback, error, circuit_open)', async () => {
+    const calls: Array<[LlmOperation, LlmOutcome]> = [];
+    const s = setup({ observeLlmCall: (operation, outcome, seconds) => {
+      assert.ok(seconds >= 0);
+      calls.push([operation, outcome]);
+    } });
+    try {
+      await s.provider.generateStructured(structured); // 503 -> deterministic fallback
+      await assert.rejects(s.provider.generateText({ instructions: 'i', prompt: 'p' })); // 503 -> error, breaker opens
+      await assert.rejects(s.provider.embed(['x'], 'query'), CircuitOpenError);
+      await s.provider.generateStructured(structured);
+
+      assert.deepEqual(calls, [
+        ['structured', 'fallback'],
+        ['text', 'error'],
+        ['embed', 'circuit_open'],
+        ['structured', 'circuit_open'],
+      ]);
+    } finally {
+      s.breaker.shutdown();
+    }
   });
 });

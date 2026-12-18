@@ -64,6 +64,9 @@
                                  One server, two databases; CONNECT revoked from PUBLIC,
                                  so neither role can reach the other service's data.
                                  (VECTOR_STORE=qdrant moves the vectors to Qdrant.)
+
+  Optional, --profile observability:  Prometheus :9090 ──scrapes──► booking-service /actuator/prometheus
+                                      Grafana    :3001               ai-service /metrics · rabbitmq :15692
 ```
 
 **Data ownership.** Each service has its own database and its own role, and neither role can connect to the other database. ai-service never reads or writes `booking_db`:
@@ -120,6 +123,73 @@ State changes are logged (`[CircuitBreaker:gemini] state -> OPEN …`). `GET /ap
 
 **If RabbitMQ is down** when a booking is made, the booking still succeeds (201, wallet debited). `booking.confirmed` waits in `booking_db.outbox_events`. The relay retries with exponential backoff (1 s doubling up to 5 min, recording `attempts` and `last_error`) and delivers the event once the broker is back. A row is marked published only after the broker's publisher confirm. A nack, an unroutable return (`mandatory=true`) or a confirm timeout counts as a failed attempt. Delivery is at-least-once with a stable `eventId`, so the idempotent consumer absorbs any re-send. The backlog (`pending`, `oldestPendingAgeSeconds`) is shown in `GET :8080/actuator/health` under `components.outbox`.
 
+### Observability
+
+Three signals, each answering a different question:
+
+| Signal | Question | How |
+|---|---|---|
+| **Correlation id** (`X-Request-Id`) | "What happened to *this* request, across every service?" | One id from the browser to the briefing, in every log line |
+| **Metrics** (Prometheus + Grafana) | "How is the system doing right now, and since when?" | Rates, latencies, error ratios, backlogs, breaker states |
+| **Health** (`/actuator/health`, `/api/ai/health`) | "Is this instance ready to serve?" | Dependency status for compose healthchecks and k8s probes |
+
+**One request id, end to end.**
+
+```
+ Angular            X-Request-Id: 7f3c…   (a UUID per API call)
+    │
+ gateway            keeps a safe id or generates one · access log req_id=7f3c…
+    │
+ booking-service    RequestIdFilter → MDC · "[req=7f3c…]" on every line
+    │               OutboxWriter stores it with the event (outbox_events.headers)
+    │
+ outbox relay       AMQP header x-request-id=7f3c…   (scheduler thread, id read from the row)
+    │
+ ai-service         consumer runs in AsyncLocalStorage · "[req=7f3c…]" on every line
+    │               chat tool calls forward X-Request-Id to booking-service
+    │
+ booking.briefed    x-request-id=7f3c… → booking-service listener restores it in the MDC
+```
+
+- **Gateway** ([nginx.conf](gateway/nginx.conf)): adopts the client's id only if it matches `[A-Za-z0-9._:-]{1,128}`, else generates one. It logs it (`req_id=`), forwards it, and returns it in the response.
+- **booking-service**: [RequestIdFilter](booking-service/src/main/java/com/smarttrip/booking/observability/RequestIdFilter.java) puts it in the SLF4J MDC, and `logging.pattern.correlation` prints `[req=…]` on every line. `OutboxWriter` stores it with the event, because the relay publishes later on a scheduler thread. The `booking.briefed` listener restores it from the AMQP header.
+- **ai-service**: [request-context.ts](ai-service/src/common/request-context.ts) keeps it in `AsyncLocalStorage`, so it survives every `await`, the streamed chat, tool calls and the RabbitMQ consumer. [RequestAwareLogger](ai-service/src/common/request-aware.logger.ts) adds it to every line. `BookingClientService` forwards it to booking-service.
+- Both services apply the same sanitising rule. An id that could forge log lines or headers is dropped, never propagated.
+- **JSON logs** for a log collector: `LOG_FORMAT=json` (ai-service), `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` (booking-service). The id becomes a `requestId` field.
+
+```bash
+docker compose logs booking-service ai-service | grep 7f3c   # every line of one booking, both services
+```
+
+**Metrics.** Prometheus scrapes three internal endpoints: `booking-service:8080/actuator/prometheus` (Micrometer), `ai-service:3000/metrics` (prom-client) and `rabbitmq:15692` (built-in plugin). None of them is routed by the gateway or the ingress. Every series carries `application`. Where both services measure the same thing, they use the same name (`http_server_requests_seconds`, `smarttrip_events_consumed_total`), so one query covers both.
+
+| Metric | Service | What it tells you |
+|---|---|---|
+| `http_server_requests_seconds{application, uri, status}` | both | Request rate, errors and p95 latency per route template |
+| `smarttrip_llm_requests_total{operation, outcome}` · `_request_duration_seconds` · `smarttrip_llm_tokens_total{type}` | ai | Gemini calls by `success` / `error` / `fallback` / `circuit_open`, latency, quota use |
+| `circuit_breaker_state{name}` (0 CLOSED, 1 OPEN, 2 HALF_OPEN) · `circuit_breaker_transitions_total` | ai | Breaker state over time |
+| `smarttrip_events_consumed_total{event, outcome}` | both | `processed` / `duplicate` / `malformed` / `failed` (the last two are dead-lettered) |
+| `smarttrip_event_processing_seconds` · `smarttrip_events_published_total` | ai | Briefing generation time, `booking.briefed` publishes |
+| `smarttrip_rag_searches_total{result}` · `smarttrip_rag_best_similarity` | ai | Policy search quality: `hit` / `rewritten` / `weak` / `empty` |
+| `http_client_requests_seconds{client="booking-service", uri, outcome}` | ai | Tool and itinerary calls to booking-service |
+| `smarttrip_bookings_confirmed_total` | booking | Committed bookings (counted after commit) |
+| `smarttrip_outbox_pending` · `smarttrip_outbox_oldest_pending_age_seconds` | booking | Outbox backlog, read at scrape time |
+| `smarttrip_outbox_published_total` · `smarttrip_outbox_publish_failures_total` | booking | Relay throughput and failed attempts |
+| `rabbitmq_detailed_queue_messages{queue}` | RabbitMQ | Queue depth, including `smarttrip.dlq` |
+
+Plus the runtime metrics: JVM, HikariCP and the RabbitMQ client (booking), and Node.js heap, event-loop lag and GC (ai).
+
+**Dashboard and alerts.** `docker compose --profile observability up -d` starts Prometheus (http://localhost:9090) and Grafana (http://localhost:3001). Grafana is read-only for anonymous visitors, and `admin` / `GRAFANA_ADMIN_PASSWORD` can edit. The provisioned **SmartTrip overview** dashboard ([observability/grafana/dashboards](observability/grafana/dashboards/smarttrip-overview.json)) has these rows:
+
+- service status, bookings, outbox backlog, DLQ depth and breaker state as tiles
+- HTTP rate and p95 latency
+- Gemini calls by outcome, latency and tokens
+- breaker timeline and RAG results
+- events, queues and the outbox relay
+- runtime
+
+[alerts.yml](observability/prometheus/alerts.yml) defines `ServiceDown`, `DeadLetterQueueNotEmpty`, `CircuitBreakerOpen`, `OutboxBacklogStuck`, `LlmMostlyDegraded` and `HighServerErrorRate`. They are listed at http://localhost:9090/alerts. No Alertmanager is deployed, so these are signals to look at, not notifications. In Kubernetes the pods carry `prometheus.io/*` scrape annotations for an existing Prometheus.
+
 ---
 
 ## Design patterns & system design decisions
@@ -138,6 +208,7 @@ State changes are logged (`[CircuitBreaker:gemini] state -> OPEN …`). `GET /ap
 | **Repository + DTO** | JPA entities (`Hotel`, `UserWallet`, `Booking`) never leave the service layer. Java records serve as request/response DTOs, with Bean Validation and RFC 7807 `ProblemDetail` errors. | The public API stays stable while the persistence model evolves. Inputs are validated at the boundary. |
 | **Contract-first events** | Java `record` ⇄ Zod schema, changed in the same commit. New fields are additive and `.nullish()` on the consumer. | Producer and consumer can be deployed independently without breaking each other. |
 | **Circuit Breaker** | One breaker per dependency (`gemini`, `booking-service`): opossum, wrapped by `DependencyBreaker` in [ai-service/src/common/circuit-breaker.ts](ai-service/src/common/circuit-breaker.ts). Retries run *inside* the breaker. Timeouts, network errors, 429 and 5xx count as failures. Other 4xx do not. | During an ongoing outage, requests fail fast or degrade instead of each one paying timeouts plus 3 retries. See *Circuit breakers* below. |
+| **Observability: correlation id + RED metrics** | `X-Request-Id` in the MDC (Java) and `AsyncLocalStorage` (Node), carried through the outbox and AMQP headers. Prometheus metrics with shared names across both services, a provisioned Grafana dashboard and alert rules ([observability/](observability)). | One id finds every log line of a booking across two languages and a broker hop. Rate, errors and duration per route, plus the domain signals that matter here: LLM degradation, breaker state, outbox backlog and DLQ depth. |
 | **Resilient startup** | The AMQP connection runs in the background with backoff and auto-reconnect. Healthchecks report DB, vector store and broker status. | The HTTP API starts even if RabbitMQ is down. `depends_on: service_healthy` orders startup. |
 
 > 📚 Study guide covering every pattern above, the patterns not used yet (Outbox, Circuit Breaker, Saga, CQRS, Event Sourcing), a microservices glossary and a roadmap: **[docs/MICROSERVICES-PATTERNS.md](docs/MICROSERVICES-PATTERNS.md)**
@@ -162,7 +233,7 @@ Milestone 6 hardens the stack against the [OWASP Top 10 (2021)](https://owasp.or
             • Bean Validation on body, path, query • loopback-only host ports
             • parameterized JPA (Criteria API)     • per-service DB roles
             • ProblemDetail without internals      • events schema-validated → DLQ
-            • actuator: health + info only
+            • actuator: health, info, prometheus (internal)
    All app containers: non-root, read-only root filesystem, cap_drop ALL, no-new-privileges
 ```
 
@@ -207,7 +278,7 @@ Each feature, the problem it addresses, how it is implemented, and where.
 |---|---|---|---|---|
 | 17 | Helmet | ai-service had no security headers when called directly, bypassing the gateway. | Helmet with a deny-all CSP for this JSON/SSE API. The gateway hides these upstream copies to avoid duplicates. | [ai-service/src/common/security.ts](ai-service/src/common/security.ts), [ai-service/src/main.ts](ai-service/src/main.ts) |
 | 18 | Strict validation | Negative prices or IDs, and SQL injection attempts. | `@Positive` on path IDs. `@DecimalMin`, `@Digits` and `@Size` on hotel search filters. Strict zod in ai-service. Queries use the Criteria API or named parameters only. Wallet debits must be positive. | [HotelController.java](booking-service/src/main/java/com/smarttrip/booking/controller/HotelController.java), [WalletController.java](booking-service/src/main/java/com/smarttrip/booking/controller/WalletController.java), [BookingController.java](booking-service/src/main/java/com/smarttrip/booking/controller/BookingController.java), [HotelRepository.java](booking-service/src/main/java/com/smarttrip/booking/repository/HotelRepository.java) |
-| 19 | No information leaks | Error bodies exposed parser messages and Java class names. | Fixed messages for every error type, `server.error.*` set to never include internals, and a JSON handler for body-parser errors in ai-service. Only actuator `health` and `info` are exposed. | [GlobalExceptionHandler.java](booking-service/src/main/java/com/smarttrip/booking/exception/GlobalExceptionHandler.java), [application.yml](booking-service/src/main/resources/application.yml), [ai-service/src/common/security.ts](ai-service/src/common/security.ts) |
+| 19 | No information leaks | Error bodies exposed parser messages and Java class names. | Fixed messages for every error type, `server.error.*` set to never include internals, and a JSON handler for body-parser errors in ai-service. Only actuator `health`, `info` and `prometheus` are exposed, and the gateway routes none of them. | [GlobalExceptionHandler.java](booking-service/src/main/java/com/smarttrip/booking/exception/GlobalExceptionHandler.java), [application.yml](booking-service/src/main/resources/application.yml), [ai-service/src/common/security.ts](ai-service/src/common/security.ts) |
 
 **Infrastructure**
 
@@ -233,11 +304,11 @@ Each feature, the problem it addresses, how it is implemented, and where.
 | **A02 Cryptographic Failures** | Secrets only in env vars (`.env` is git-ignored; Kubernetes Secret). Upload keys are compared in constant time. *Deliberate gap:* no TLS in the local demo (see below). | [.env.example](.env.example), [upload-validation.ts](ai-service/src/documents/upload-validation.ts) |
 | **A03 Injection** | SQL: Spring Data Criteria API and named parameters only, never string concatenation. Input: Bean Validation (`@Positive`, `@Min/@Max`, `@DecimalMin`, `@Digits`, `@Size`) on bodies, paths and queries, and strict zod in ai-service. XSS: Angular's sanitizer on `[innerHTML]` and a CSP without inline scripts. Sanitised upload filenames. | [HotelRepository](booking-service/src/main/java/com/smarttrip/booking/repository/HotelRepository.java), [controllers](booking-service/src/main/java/com/smarttrip/booking/controller), [itinerary.schema.ts](ai-service/src/ai/itinerary.schema.ts) |
 | **A04 Insecure Design** | Per-IP rate limits on the routes that spend the Gemini quota. Prices and totals are always computed server-side: the client never sends a price, `UserWallet.debit` rejects non-positive amounts, and `nights` must be 1–30. AI tools are read-only, and paying always needs the user's click. | [gateway/nginx.conf](gateway/nginx.conf), [BookingRequest](booking-service/src/main/java/com/smarttrip/booking/dto/BookingRequest.java) |
-| **A05 Security Misconfiguration** | Gateway headers: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, CSP, COOP, `server_tokens off`. Helmet in ai-service. Errors never include stack traces or parser messages (`server.error.*`, `GlobalExceptionHandler`, body-parser handler). Only actuator `health` and `info` are exposed. Request bodies are bounded. Containers are hardened (see below). | [security-headers.conf](gateway/security-headers.conf), [security.ts](ai-service/src/common/security.ts), [GlobalExceptionHandler](booking-service/src/main/java/com/smarttrip/booking/exception/GlobalExceptionHandler.java) |
+| **A05 Security Misconfiguration** | Gateway headers: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, CSP, COOP, `server_tokens off`. Helmet in ai-service. Errors never include stack traces or parser messages (`server.error.*`, `GlobalExceptionHandler`, body-parser handler). Only actuator `health`, `info` and `prometheus` are exposed (internal only, not routed). Request bodies are bounded. Containers are hardened (see below). | [security-headers.conf](gateway/security-headers.conf), [security.ts](ai-service/src/common/security.ts), [GlobalExceptionHandler](booking-service/src/main/java/com/smarttrip/booking/exception/GlobalExceptionHandler.java) |
 | **A06 Vulnerable Components** | `npm run audit:security` (fails on high or critical) and `mvn -Psecurity verify` (OWASP dependency-check, fails on CVSS ≥ 7), both run on demand. Lockfiles plus `npm ci`. A transitive `undici` advisory is pinned to the fixed version with `overrides`. | [ai-service/package.json](ai-service/package.json), [booking-service/pom.xml](booking-service/pom.xml) |
 | **A07 Identification & Authentication** | *Not applicable by design:* the brief forbids login flows (see below). | — |
 | **A08 Software & Data Integrity** | Every event is validated (zod / Bean Validation). Invalid events are dead-lettered, never applied. The broker is reachable only from inside the stack, with credentials, so a forged `booking.briefed` cannot be injected from outside. The upload key protects the RAG source in public deployments. | [booking-confirmed.consumer.ts](ai-service/src/rabbitmq), [BookingBriefedListener](booking-service/src/main/java/com/smarttrip/booking/messaging/BookingBriefedListener.java) |
-| **A09 Logging & Monitoring** | `X-Request-Id` end to end. `eventId` and `bookingRef` on every publish and consume line. Rate-limit rejections are logged by nginx (`limit_req_log_level warn`). Rejected inputs are logged server-side without being echoed. | gateway access log, service logs |
+| **A09 Logging & Monitoring** | `X-Request-Id` end to end, on every log line of both services; unsafe ids are replaced, never logged (log injection). `eventId` and `bookingRef` on every publish and consume line. Prometheus metrics and alert rules for 5xx ratio, DLQ depth, open breakers and outbox backlog. Rate-limit rejections are logged by nginx (`limit_req_log_level warn`). Rejected inputs are logged server-side without being echoed. | gateway access log, service logs, [observability/](observability) |
 | **A10 SSRF** | No endpoint fetches a URL supplied by a user or the model. `BOOKING_SERVICE_URL` and `QDRANT_URL` come only from configuration. | [app-config.ts](ai-service/src/config/app-config.ts) |
 
 ### OWASP Top 10 for LLM Applications
@@ -327,6 +398,8 @@ When all containers report `healthy` (`docker compose ps`), open:
 
 Optional Qdrant vector store: `VECTOR_STORE=qdrant docker compose --profile qdrant up --build`.
 
+Optional metrics and dashboard: `docker compose --profile observability up -d`. This adds Prometheus on http://localhost:9090 and Grafana on http://localhost:3001 (dashboard **SmartTrip overview**). See *Observability*.
+
 ---
 
 ## Try it: end-to-end demo with the sample policy
@@ -415,6 +488,10 @@ All configuration comes from environment variables (12-factor), with working def
 | `POSTGRES_ADMIN_USER` / `POSTGRES_ADMIN_PASSWORD` | `postgres` / `postgres` | Superuser, used only by the init script |
 | `RABBITMQ_USER` / `RABBITMQ_PASSWORD` | `smarttrip` / `smarttrip` | Broker credentials |
 | `GATEWAY_PORT` | `80` | Host port of the gateway |
+| `LOG_FORMAT` | `text` | ai-service log lines: `text` \| `json` (both carry the request id) |
+| `LOGGING_STRUCTURED_FORMAT_CONSOLE` | *(unset)* | booking-service JSON logs: `ecs` \| `logstash` (Spring Boot structured logging) |
+| `PROMETHEUS_HOST_PORT` / `PROMETHEUS_RETENTION` | `9090` / `7d` | Prometheus (profile `observability`) |
+| `GRAFANA_HOST_PORT` / `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `3001` / `admin` / `admin` | Grafana (profile `observability`); anonymous visitors are read-only |
 | `OUTBOX_POLL_INTERVAL` / `OUTBOX_BATCH_SIZE` | `1s` / `50` | Outbox relay: pause between runs, rows claimed per transaction |
 | `OUTBOX_CONFIRM_TIMEOUT` | `5s` | Wait for publisher confirms before counting a failed attempt |
 | `OUTBOX_INITIAL_BACKOFF` / `OUTBOX_MAX_BACKOFF` | `1s` / `5m` | Retry delay, doubled per failed attempt, capped (rows are never given up on) |
@@ -494,6 +571,7 @@ smarttrip-ai/
 ├── gateway/           nginx.conf — API Gateway (routing, rate limits); security-headers.conf — CSP & headers
 ├── db/                00-create-databases.sh (booking_db + ai_db, roles), init.sql (booking schema + seed)
 ├── k8s/               Kubernetes manifests (kustomize)
+├── observability/     Prometheus scrape config + alert rules, Grafana provisioning + SmartTrip dashboard
 ├── sample-docs/       Corporate_Travel_Policy_2026.pdf
 └── docker-compose.yml
 ```
@@ -505,4 +583,4 @@ smarttrip-ai/
 - **Outbox: polling, at-least-once.** The relay polls every second, so `booking.confirmed` can take up to about a second longer than a direct publish. It holds its row locks while it waits for confirms (`OUTBOX_CONFIRM_TIMEOUT`). A confirm lost after the broker stored the message means a re-send with the same `eventId`, which consumers de-duplicate. Ordering is per row, not global (a retried row can overtake), which is fine for one event per booking. CDC (Debezium on the WAL) would remove the polling but needs Kafka Connect, which is out of scope here.
 - **One Postgres server, two databases.** The services are isolated at the database and role level, which is enough to enforce ownership. In production each database would get its own instance.
 - **No authentication, by design.** A demo user (`userId = 1`) is pre-seeded. A real deployment would put OIDC at the gateway and propagate the user identity in a JWT. See *Security Architecture → Deliberate gaps*.
-- **Observability.** `X-Request-Id` is propagated from the gateway through the services and into AMQP headers, and every event log line carries `eventId` and `bookingRef`. The next steps are OpenTelemetry traces and RED metrics.
+- **Observability: correlation ids, not traces.** `X-Request-Id` links log lines across services, and Prometheus shows rates and latencies. There is no distributed tracing, so the time spent in each hop of one request is not visible as a span tree. The next step is OpenTelemetry (Micrometer Tracing and the Node SDK, with W3C `traceparent` in HTTP and AMQP headers), with the trace id replacing the request id in the logs. Logs are read with `docker compose logs`. A log store (Loki) would make them searchable over time.
