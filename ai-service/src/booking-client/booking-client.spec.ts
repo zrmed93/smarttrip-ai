@@ -62,7 +62,7 @@ describe('BookingClientService circuit breaker', () => {
   it('chat tools answer "temporarily unavailable" while OPEN', async () => {
     await open();
     const documents = { searchPolicy: async () => [] } as unknown as DocumentsService;
-    const tools = createTravelTools({ documents, bookingClient: client, defaultUserId: 1 });
+    const tools = createTravelTools({ documents, bookingClient: client, userId: 1 });
     const opts = { toolCallId: 't', messages: [], context: {} } as never;
 
     const hotels = (await tools.searchHotels.execute!({ city: 'Tunis' }, opts)) as Record<string, unknown>;

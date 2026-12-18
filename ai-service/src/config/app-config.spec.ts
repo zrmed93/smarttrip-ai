@@ -44,4 +44,18 @@ describe('loadConfig', () => {
     assert.deepEqual([llm.thinkingLevel, llm.timeoutMs, llm.maxRetries], ['default', 5000, 0]);
     assert.throws(() => loadConfig({ GEMINI_THINKING_LEVEL: 'turbo' }), /GEMINI_THINKING_LEVEL/);
   });
+
+  it('caps LLM output tokens (default 8192) and rejects absurd values', () => {
+    assert.equal(loadConfig({}).llm.maxOutputTokens, 8192);
+    assert.equal(loadConfig({ LLM_MAX_OUTPUT_TOKENS: '2048' }).llm.maxOutputTokens, 2048);
+    assert.throws(() => loadConfig({ LLM_MAX_OUTPUT_TOKENS: '10' }), /LLM_MAX_OUTPUT_TOKENS/);
+  });
+
+  it('defaults to open uploads and requires a strong key in key mode', () => {
+    assert.deepEqual(loadConfig({}).uploads, { mode: 'open', apiKey: undefined });
+    assert.throws(() => loadConfig({ UPLOAD_MODE: 'key' }), /UPLOAD_API_KEY/);
+    assert.throws(() => loadConfig({ UPLOAD_MODE: 'key', UPLOAD_API_KEY: 'short' }), /UPLOAD_API_KEY/);
+    const key = 'k'.repeat(32);
+    assert.deepEqual(loadConfig({ UPLOAD_MODE: 'key', UPLOAD_API_KEY: ` ${key} ` }).uploads, { mode: 'key', apiKey: key });
+  });
 });

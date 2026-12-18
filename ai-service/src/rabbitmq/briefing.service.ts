@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { z } from 'zod';
 import { CircuitOpenError } from '../common/circuit-breaker.js';
+import { BOUNDARY_INSTRUCTIONS, sanitizeLine, stripControlChars } from '../common/prompt-guard.js';
 import { withRetry } from '../common/retry.js';
 import { LLM_PROVIDER, type LLMProviderStrategy } from '../llm/llm-provider.strategy.js';
 import { BookingEventsPublisher } from './booking-events.publisher.js';
@@ -26,6 +27,9 @@ export const bookingConfirmedEventSchema = z.object({
 });
 export type BookingConfirmedEvent = z.infer<typeof bookingConfirmedEventSchema>;
 
+/** Upper bound on a stored briefing (the prompt asks for at most 220 words). */
+export const MAX_BRIEFING_CHARS = 4000;
+
 export type BriefingOutcome = 'published' | 'already-processed';
 
 /**
@@ -50,7 +54,7 @@ export class BriefingService {
     if (await this.processedEvents.isProcessed(event.eventId)) return 'already-processed';
 
     // Gemini circuit OPEN: fail at once (no pointless retries); the consumer dead-letters as for any failure.
-    const briefing = await withRetry(() => this.llm.generateText(this.buildPrompt(event)), {
+    const raw = await withRetry(() => this.llm.generateText(this.buildPrompt(event)), {
       maxAttempts: 3,
       baseDelayMs: 1000,
       shouldRetry: (err) => !(err instanceof CircuitOpenError),
@@ -59,6 +63,8 @@ export class BriefingService {
           `Briefing generation eventId=${event.eventId} bookingRef=${event.bookingRef} failed (attempt ${attempt}): ${err instanceof Error ? err.message : err}; retrying in ${delay}ms`,
         ),
     });
+    // Output handling (OWASP LLM05): plain text only, bounded. The frontend also sanitises the rendered HTML.
+    const briefing = stripControlChars(raw).slice(0, MAX_BRIEFING_CHARS);
     if (!briefing.trim()) throw new Error('LLM returned an empty briefing');
 
     await withRetry(
@@ -76,9 +82,10 @@ export class BriefingService {
   buildPrompt(e: BookingConfirmedEvent) {
     const confirmed = e.confirmedAt ? new Date(e.confirmedAt) : new Date();
     const month = (Number.isNaN(confirmed.getTime()) ? new Date() : confirmed).toLocaleString('en-US', { month: 'long' });
-    const traveller = e.travellerName ?? 'the traveller';
-    const hotel = [e.hotelName ?? 'their hotel', e.stars ? `(${e.stars}-star)` : null].filter(Boolean).join(' ');
-    const city = e.city ?? 'Tunisia';
+    // Event fields are data, not instructions: single line, bounded.
+    const traveller = e.travellerName ? sanitizeLine(e.travellerName, 80) : 'the traveller';
+    const hotel = [e.hotelName ? sanitizeLine(e.hotelName, 120) : 'their hotel', e.stars ? `(${e.stars}-star)` : null].filter(Boolean).join(' ');
+    const city = e.city ? sanitizeLine(e.city, 60) : 'Tunisia';
     const cancellation =
       e.freeCancellation == null
         ? null
@@ -92,6 +99,8 @@ export class BriefingService {
         '"### Local tips" (4-5 bullets: getting around, money/cash in TND, etiquette, safety, must-try food),',
         '"### Useful phrases" (3 Tunisian Arabic/French phrases with meaning).',
         'Address the traveller by first name in a one-line greeting. No preamble, no closing remarks.',
+        '',
+        BOUNDARY_INSTRUCTIONS,
       ].join('\n'),
       prompt: [
         `Briefing for ${traveller}: ${e.nights ?? 'a few'} night(s) at ${hotel} in ${city}, Tunisia.`,

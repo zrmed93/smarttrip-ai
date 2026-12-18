@@ -53,6 +53,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000 # "node" user of node:22-alpine
         runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: ai-service
           image: smarttrip/ai-service:1.0.0
@@ -68,6 +69,9 @@ spec:
               value: "3000"
             - name: GEMINI_API_KEY
               valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: GEMINI_API_KEY } }
+            # Needed only with UPLOAD_MODE=key (ConfigMap).
+            - name: UPLOAD_API_KEY
+              valueFrom: { secretKeyRef: { name: smarttrip-secrets, key: UPLOAD_API_KEY, optional: true } }
             - name: DB_NAME
               valueFrom: { configMapKeyRef: { name: smarttrip-config, key: AI_DB_NAME } }
             - name: DB_USER

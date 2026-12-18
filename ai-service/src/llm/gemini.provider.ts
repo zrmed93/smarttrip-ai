@@ -65,11 +65,12 @@ export class GeminiProvider implements LLMProviderStrategy {
     this.name = `gemini:${config.chatModel}`;
   }
 
-  /** Latency controls shared by every generation call: thinking depth and retry count. */
+  /** Controls shared by every generation call: thinking depth, retry count and the output token cap (OWASP LLM10). */
   private get generationOptions() {
-    const { thinkingLevel, maxRetries } = this.config;
+    const { thinkingLevel, maxRetries, maxOutputTokens } = this.config;
     return {
       maxRetries,
+      maxOutputTokens,
       ...(thinkingLevel === 'default'
         ? {}
         : { providerOptions: { google: { thinkingConfig: { thinkingLevel } } } }),

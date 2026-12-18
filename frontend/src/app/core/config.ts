@@ -13,4 +13,4 @@ export const BRIEFING_POLL_INTERVAL_MS = 3_000;
 export const BRIEFING_MAX_POLLS = 40;
 
 /** Mirrors ai-service MAX_PDF_BYTES and the gateway's client_max_body_size. */
-export const MAX_PDF_BYTES = 20 * 1024 * 1024;
+export const MAX_PDF_BYTES = 5 * 1024 * 1024;

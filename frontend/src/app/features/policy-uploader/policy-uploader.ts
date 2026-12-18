@@ -28,7 +28,7 @@ import { DocumentsStore } from '../../data/documents.store';
         } @else {
           <span class="text-2xl" aria-hidden="true">📄</span>
           <span class="mt-1 text-sm font-medium text-slate-700">Drop a PDF or <span class="text-teal-700 underline">browse</span></span>
-          <span class="text-xs text-slate-400">Max 20 MB · re-uploading a file replaces it</span>
+          <span class="text-xs text-slate-400">Max 5 MB · re-uploading a file replaces it</span>
         }
       </label>
 

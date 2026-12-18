@@ -10,6 +10,7 @@ import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -55,7 +56,7 @@ public class BookingController {
     @ApiResponse(responseCode = "404", description = "Unknown user",
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @GetMapping("/{userId}")
-    public List<BookingResponse> listForUser(@Parameter(example = "1") @PathVariable Integer userId) {
+    public List<BookingResponse> listForUser(@Parameter(example = "1") @PathVariable @Positive Integer userId) {
         return bookingService.getBookingsForUser(userId);
     }
 }

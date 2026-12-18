@@ -1,21 +1,29 @@
 # =============================================================================
 # Ingress (ingress-nginx) - the Kubernetes counterpart of /gateway/nginx.conf
 #
-#   http://smarttrip.local/api/ai/*    -> ai-service:3000       (streaming, unbuffered)
-#   http://smarttrip.local/api/core/*  -> booking-service:8080
-#   http://smarttrip.local/            -> frontend:80
+#   http://smarttrip.local/api/ai/chat|itinerary  -> ai-service:3000   streaming, 15 req/min per IP
+#   http://smarttrip.local/api/ai/documents/upload -> ai-service:3000   6 MB body, 3 req/min per IP
+#   http://smarttrip.local/api/ai/*               -> ai-service:3000   10 req/s per IP
+#   http://smarttrip.local/api/core/*             -> booking-service:8080
+#   http://smarttrip.local/                       -> frontend:80
 #
-# Two Ingress objects because ingress-nginx annotations apply per Ingress: only
-# the AI routes get proxy buffering disabled and long timeouts.
-# ingress-nginx generates and forwards X-Request-ID by default.
+# One Ingress per rate-limit / buffering class, because ingress-nginx annotations apply to a
+# whole Ingress. Exact paths win over the /api/ai prefix. ingress-nginx generates and forwards
+# X-Request-ID by default.
+#
+# Rate limits (OWASP A04 / LLM10): ingress-nginx answers 503 by default. Set
+# limit-req-status-code: "429" in the controller ConfigMap so clients get 429 as with the compose gateway.
+# Security headers: sent by the frontend container (frontend/security-headers.conf) and by Helmet
+# in ai-service, because ingress-nginx disables header snippet annotations by default.
 #
 # Local cluster: add "127.0.0.1 smarttrip.local" to your hosts file.
-# TLS: add a "tls:" block with a cert-manager issuer for a real domain.
+# TLS: add a "tls:" block with a cert-manager issuer for a real domain, then enable HSTS
+# (nginx.ingress.kubernetes.io/hsts is on by default for TLS hosts).
 # =============================================================================
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: smarttrip-ai
+  name: smarttrip-ai-llm
   namespace: smarttrip
   labels:
     app.kubernetes.io/part-of: smarttrip-ai
@@ -26,8 +34,70 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
     nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
-    # PDF policy uploads
-    nginx.ingress.kubernetes.io/proxy-body-size: 20m
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+    # Every request costs Gemini tokens: 15 per minute per client IP (burst = rpm x multiplier).
+    nginx.ingress.kubernetes.io/limit-rpm: "15"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: smarttrip.local
+      http:
+        paths:
+          - path: /api/ai/chat
+            pathType: Exact
+            backend:
+              service:
+                name: ai-service
+                port: { name: http }
+          - path: /api/ai/itinerary
+            pathType: Exact
+            backend:
+              service:
+                name: ai-service
+                port: { name: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: smarttrip-ai-upload
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/part-of: smarttrip-ai
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    # Policy PDFs are limited to 5 MB by ai-service; 6m leaves room for multipart overhead.
+    nginx.ingress.kubernetes.io/proxy-body-size: 6m
+    # Each upload is embedded chunk by chunk (Gemini quota): 3 per minute per client IP.
+    nginx.ingress.kubernetes.io/limit-rpm: "3"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: smarttrip.local
+      http:
+        paths:
+          - path: /api/ai/documents/upload
+            pathType: Exact
+            backend:
+              service:
+                name: ai-service
+                port: { name: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: smarttrip-ai
+  namespace: smarttrip
+  labels:
+    app.kubernetes.io/part-of: smarttrip-ai
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+    # Document list, health: no Gemini cost, generous ceiling.
+    nginx.ingress.kubernetes.io/limit-rps: "10"
 spec:
   ingressClassName: nginx
   rules:
@@ -50,6 +120,8 @@ metadata:
     app.kubernetes.io/part-of: smarttrip-ai
   annotations:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+    nginx.ingress.kubernetes.io/limit-rps: "10"
 spec:
   ingressClassName: nginx
   rules:

@@ -27,6 +27,14 @@ const envSchema = z.object({
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   // AI SDK retries on 429/5xx with backoff; each retry is a silent wait on the free tier.
   LLM_MAX_RETRIES: z.coerce.number().int().min(0).default(1),
+  // Upper bound on generated tokens per call (chat step, itinerary, briefing). OWASP LLM10 Unbounded Consumption.
+  // Gemini 3.x counts thinking tokens against it, so keep headroom above the visible answer size.
+  LLM_MAX_OUTPUT_TOKENS: z.coerce.number().int().min(256).max(65536).default(8192),
+
+  // Policy PDF uploads (OWASP A01 / LLM04 data poisoning): "open" = anyone may upload (frictionless demo,
+  // still rate-limited and validated); "key" = POST /documents/upload requires header X-Upload-Key = UPLOAD_API_KEY.
+  UPLOAD_MODE: z.enum(['open', 'key']).default('open'),
+  UPLOAD_API_KEY: z.string().optional(),
 
   // PostgreSQL, database-per-service: ai-service owns ai_db (vector chunks, processed_events)
   // and has no credentials for booking_db. Defaults target the docker-compose Postgres on host port 5433.
@@ -89,7 +97,9 @@ export type AppConfig = {
     thinkingLevel: 'default' | 'minimal' | 'low' | 'medium' | 'high';
     timeoutMs: number;
     maxRetries: number;
+    maxOutputTokens: number;
   };
+  uploads: { mode: 'open' | 'key'; apiKey: string | undefined };
   db: { host: string; port: number; database: string; user: string; password: string };
   vectorStore: {
     provider: 'pgvector' | 'qdrant';
@@ -135,6 +145,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   const e = parsed.data;
   const apiKey = e.GEMINI_API_KEY?.trim() || e.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || undefined;
+  const uploadApiKey = e.UPLOAD_API_KEY?.trim() || undefined;
+  if (e.UPLOAD_MODE === 'key' && (!uploadApiKey || uploadApiKey.length < 16)) {
+    throw new Error('Invalid environment configuration: UPLOAD_MODE=key requires UPLOAD_API_KEY (at least 16 characters)');
+  }
 
   return {
     port: e.PORT,
@@ -148,7 +162,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       thinkingLevel: e.GEMINI_THINKING_LEVEL,
       timeoutMs: e.LLM_TIMEOUT_MS,
       maxRetries: e.LLM_MAX_RETRIES,
+      maxOutputTokens: e.LLM_MAX_OUTPUT_TOKENS,
     },
+    uploads: { mode: e.UPLOAD_MODE, apiKey: uploadApiKey },
     db: {
       host: e.DB_HOST,
       port: e.DB_PORT,

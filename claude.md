@@ -48,7 +48,7 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 	• POST /api/core/bookings -> validates balance, deducts funds, saves booking, publishes booking.confirmed to RabbitMQ.
 	• GET /api/core/bookings/{userId} -> returns bookings including async ai_briefing.
 • ai-service (Port 3000):
-	• POST /api/ai/documents/upload -> parses PDF, chunks text (500 chars, 50 overlap), embeds via Gemini, stores the chunks in the configured VectorStore (pgvector document_chunks or Qdrant policy_chunks); re-uploading a file replaces its chunks.
+	• POST /api/ai/documents/upload -> validates (real PDF, <= 5 MB, optional X-Upload-Key), parses PDF, strips control characters, chunks text (500 chars, 50 overlap), embeds via Gemini, stores the chunks in the configured VectorStore (pgvector document_chunks or Qdrant policy_chunks); re-uploading a file replaces its chunks.
 	• POST /api/ai/chat -> Vercel AI SDK streamText with 3 tools: searchTravelPolicy(query), searchHotels(city, maxPrice), and getWalletBalance(userId).
 	• POST /api/ai/itinerary -> Vercel AI SDK generateObject + Zod returning { destination, hotelId, hotelName, nights, totalCostTND, withinBudget, policyViolationReason, days: [{ day, title, activities, estimatedCost }] }.
 • frontend (Port 4200):
@@ -93,4 +93,12 @@ Project: SmartTrip AI (Event-Driven Polyglot Microservices Travel & Expense Conc
 • Testing:
 	• booking-service: unit tests for services, Testcontainers ITs for the full flow (DB + RabbitMQ). ai-service: unit tests (node:test, npm test; *.spec.ts compiled to dist-test, excluded from the build) for consumers/handlers with mocked LLM, broker and pool.
 	• A new event is not done until a test covers: happy path, duplicate delivery (idempotent), and invalid payload (dead-lettered).
+• Security (OWASP Top 10 & LLM Top 10; documented in README "Security Architecture"):
+	• Gateway: every location includes security-headers.conf (nginx drops inherited add_header once a location sets its own). Keep gateway/security-headers.conf and frontend/security-headers.conf identical. Routes that spend Gemini quota get a limit_req zone (ai_llm 15r/m: chat + itinerary; ai_upload 3r/m); mirror limits in k8s/ingress.yaml. Default body 1m; only the upload route allows 6m. Service, DB and broker host ports bind to 127.0.0.1; only the gateway is public.
+	• No authentication by design: ai-service acts only as DEMO_USER_ID (assertDemoUser -> 403 for any other userId). Tools are read-only, take no userId and are bound server-side; booking/payment always needs the user's click.
+	• Request schemas in ai-service are zod .strict() (unknown fields -> 400); there is no client "system" role. Bound every string, array and number. In booking-service put Bean Validation on bodies, @PathVariable and @RequestParam; queries use Criteria API or named parameters only.
+	• Prompts: end every system prompt with BOUNDARY_INSTRUCTIONS (src/common/prompt-guard.ts); wrap user free text and retrieved documents with wrapUntrusted(); never put secrets in prompts; never use model output in SQL, shell or URL fetches; recompute prices/budgets server-side; sanitizeLine + length caps on model text before it leaves the service. Every LLM call has maxOutputTokens (LLM_MAX_OUTPUT_TOKENS).
+	• Uploads: check %PDF- magic bytes (not mimetype), 5 MB max, sanitizeFilename, sanitizeExtractedText before embedding; UPLOAD_MODE=key gates uploads with X-Upload-Key (constant-time compare).
+	• Errors never echo exception/parser messages or stack traces (booking: GlobalExceptionHandler + server.error.*; ai-service: { statusCode, message }, bodyParserErrorHandler).
+	• Containers: non-root, read_only + tmpfs, cap_drop ALL, no-new-privileges (compose anchors x-hardened / x-hardened-nginx; k8s securityContext). Scans on demand: npm run audit:security, mvn -Psecurity verify.
 • Procedures: use the add-domain-event skill (.claude/skills/add-domain-event) when adding a new event type end to end.

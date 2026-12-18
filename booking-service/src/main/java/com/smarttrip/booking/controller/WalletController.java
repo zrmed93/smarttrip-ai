@@ -8,6 +8,7 @@ import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.constraints.Positive;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -30,7 +31,7 @@ public class WalletController {
     @ApiResponse(responseCode = "404", description = "No wallet for this user",
             content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
     @GetMapping("/{userId}")
-    public WalletResponse getWallet(@Parameter(example = "1") @PathVariable Integer userId) {
+    public WalletResponse getWallet(@Parameter(example = "1") @PathVariable @Positive Integer userId) {
         return walletService.getWallet(userId);
     }
 }

@@ -45,4 +45,33 @@ class HotelControllerTest {
 
         verifyNoInteractions(hotelService);
     }
+
+    @Test
+    void negativeOrZeroMaxPriceIsRejectedBeforeReachingTheService() throws Exception {
+        for (String bad : new String[]{"-50", "0"}) {
+            mockMvc.perform(get("/api/core/hotels").param("maxPrice", bad))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.title").value("Validation failed"))
+                    .andExpect(jsonPath("$.errors.maxPrice").exists());
+        }
+        verifyNoInteractions(hotelService);
+    }
+
+    @Test
+    void overlongCityIsRejected() throws Exception {
+        mockMvc.perform(get("/api/core/hotels").param("city", "x".repeat(61)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.city").exists());
+        verifyNoInteractions(hotelService);
+    }
+
+    @Test
+    void sqlMetacharactersInCityAreTreatedAsPlainData() throws Exception {
+        String payload = "Tunis' OR '1'='1";
+        when(hotelService.search(payload, null)).thenReturn(List.of());
+
+        mockMvc.perform(get("/api/core/hotels").param("city", payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+    }
 }

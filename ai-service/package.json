@@ -12,7 +12,8 @@
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "tsc -p tsconfig.spec.json && node --test \"dist-test/**/*.spec.js\""
+    "test": "tsc -p tsconfig.spec.json && node --test \"dist-test/**/*.spec.js\"",
+    "audit:security": "npm audit --omit=dev --audit-level=high"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.141",
@@ -22,6 +23,7 @@
     "@qdrant/js-client-rest": "^1.20.0",
     "ai": "^7.1.7",
     "amqplib": "^2.4.4",
+    "helmet": "^9.0.0",
     "opossum": "^10.0.0",
     "pdf-parse": "^2.4.5",
     "pg": "^8.23.1",
@@ -38,5 +40,8 @@
     "@types/pg": "^8.23.1",
     "typescript": "~6.0.3"
   },
-  "type": "module"
+  "type": "module",
+  "overrides": {
+    "undici": "^7.30.5"
+  }
 }

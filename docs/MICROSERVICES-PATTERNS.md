@@ -68,7 +68,7 @@ This guide explains the microservices design patterns behind SmartTrip AI. For e
 - **In SmartTrip:**
   - Docker Compose uses Nginx: [gateway/nginx.conf](../gateway/nginx.conf). Kubernetes uses ingress-nginx: [k8s/ingress.yaml](../k8s/ingress.yaml).
   - It routes `/api/ai/*` → ai-service, `/api/core/*` → booking-service, and `/` → frontend.
-  - It generates or forwards `X-Request-Id`, turns off buffering for the streamed chat, allows 20 MB uploads, and sets timeouts.
+  - It generates or forwards `X-Request-Id`, turns off buffering for the streamed chat, allows 6 MB request bodies on the upload route only (1 MB elsewhere), sets timeouts, adds the security headers (CSP, nosniff, frame denial) and applies per-IP rate limits.
 - **Gateway vs load balancer:** a load balancer spreads traffic across **copies of the same** service. A gateway routes requests to **different** services based on the path. Ingress does both: it routes at layer 7 and balances load across pods. See the [glossary](#load-balancer-vs-api-gateway-vs-ingress).
 
 ### 2.3 Event-Driven Architecture & Choreography

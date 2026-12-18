@@ -1,5 +1,7 @@
 import { HttpErrorResponse } from '@angular/common/http';
 
+export const RATE_LIMITED_MESSAGE = 'You are sending requests too quickly. Please wait a moment and try again.';
+
 /**
  * Turns any backend error into one display string. Handles:
  *  - booking-service RFC 7807 ProblemDetail: { title, detail, errors?: { field: msg } }
@@ -10,6 +12,8 @@ import { HttpErrorResponse } from '@angular/common/http';
 export function toErrorMessage(error: unknown): string {
   if (error instanceof HttpErrorResponse) {
     if (error.status === 0) return 'Cannot reach the server. Is the backend running?';
+    // Gateway rate limit (protects the shared Gemini quota): the body may be JSON or an HTML page.
+    if (error.status === 429) return messageFromBody(error.error) ?? RATE_LIMITED_MESSAGE;
     return messageFromBody(error.error) ?? `Request failed (${error.status}${error.statusText ? ` ${error.statusText}` : ''})`;
   }
   if (error instanceof Error) return messageFromBody(error.message) ?? (error.message || 'Unexpected error');

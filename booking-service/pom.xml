@@ -20,6 +20,8 @@
     <properties>
         <java.version>21</java.version>
         <springdoc.version>3.3.0</springdoc.version>
+        <!-- Used only by the "security" profile (mvn -Psecurity verify). -->
+        <dependency-check.version>12.1.0</dependency-check.version>
     </properties>
 
     <dependencies>
@@ -122,4 +124,37 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Dependency vulnerability scan (OWASP A06 / LLM03), on demand only so normal builds stay offline-friendly:
+               mvn -Psecurity verify -DskipTests            (set NVD_API_KEY for a much faster NVD download)
+             The build fails on any dependency with a CVSS score >= 7 (high / critical). -->
+        <profile>
+            <id>security</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.owasp</groupId>
+                        <artifactId>dependency-check-maven</artifactId>
+                        <version>${dependency-check.version}</version>
+                        <configuration>
+                            <failBuildOnCVSS>7</failBuildOnCVSS>
+                            <nvdApiKeyEnvironmentVariable>NVD_API_KEY</nvdApiKeyEnvironmentVariable>
+                            <formats>
+                                <format>HTML</format>
+                                <format>JSON</format>
+                            </formats>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>check</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

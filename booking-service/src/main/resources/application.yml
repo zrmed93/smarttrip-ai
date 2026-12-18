@@ -1,5 +1,14 @@
 server:
   port: 8080
+  # Security (OWASP A05): Spring's fallback /error page never reveals internals. API errors are
+  # RFC 7807 bodies written by GlobalExceptionHandler.
+  error:
+    include-stacktrace: never
+    include-exception: false
+    include-message: never
+    include-binding-errors: never
+    whitelabel:
+      enabled: false
 
 spring:
   application:

@@ -1,13 +1,21 @@
 import { z } from 'zod';
 
-export const itineraryRequestSchema = z.object({
-  destination: z.string().trim().min(2).max(60),
-  nights: z.number().int().min(1).max(30),
-  /** Optional trip budget in TND; the effective budget is min(budget, wallet balance). */
-  budgetTND: z.number().positive().optional(),
-  preferences: z.string().trim().max(500).optional(),
-  userId: z.number().int().positive().optional(),
-});
+/** Strict: unknown fields are rejected (400). Free text is bounded and later wrapped as untrusted data. */
+export const itineraryRequestSchema = z
+  .object({
+    destination: z
+      .string()
+      .trim()
+      .min(2)
+      .max(60)
+      .regex(/^[\p{L}\p{M}\s'.-]+$/u, 'letters, spaces, apostrophes, dots and hyphens only'),
+    nights: z.number().int().min(1).max(30),
+    /** Optional trip budget in TND; the effective budget is min(budget, wallet balance). */
+    budgetTND: z.number().positive().max(1_000_000).optional(),
+    preferences: z.string().trim().max(500).optional(),
+    userId: z.number().int().positive().optional(),
+  })
+  .strict();
 export type ItineraryRequest = z.infer<typeof itineraryRequestSchema>;
 
 /**
@@ -39,22 +47,29 @@ export const itineraryGenerationSchema = z.object({
 export type ItineraryDraft = z.infer<typeof itineraryGenerationSchema>;
 
 /** Strict contract returned to the frontend (mirrored in frontend/src/app/core/models.ts). */
-const daySchema = z.object({
-  day: z.number().int().min(1),
-  title: z.string().min(1),
-  activities: z.array(z.string().min(1)).min(1).max(8),
-  estimatedCost: z.number().min(0),
-});
+/** Output limits (OWASP LLM05): model text is length-capped and control characters are stripped in enforceRules. */
+export const MAX_TITLE_CHARS = 120;
+export const MAX_ACTIVITY_CHARS = 200;
+export const MAX_REASON_CHARS = 500;
+
+const daySchema = z
+  .object({
+    day: z.number().int().min(1),
+    title: z.string().min(1).max(MAX_TITLE_CHARS),
+    activities: z.array(z.string().min(1).max(MAX_ACTIVITY_CHARS)).min(1).max(8),
+    estimatedCost: z.number().min(0).max(1_000_000),
+  })
+  .strict();
 
 const itineraryContractSchema = z.object({
-  destination: z.string().min(1),
+  destination: z.string().min(1).max(60),
   hotelId: z.number().int().positive(),
-  hotelName: z.string().min(1),
-  nights: z.number().int().min(1),
+  hotelName: z.string().min(1).max(120),
+  nights: z.number().int().min(1).max(30),
   totalCostTND: z.number().min(0),
   withinBudget: z.boolean(),
-  policyViolationReason: z.string().nullable(),
-  days: z.array(daySchema).min(1).max(31),
+  policyViolationReason: z.string().max(MAX_REASON_CHARS).nullable(),
+  days: z.array(daySchema).min(1).max(30),
 });
 
 export interface ItineraryRules {

@@ -1,5 +1,5 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { toErrorMessage } from './api-error';
+import { RATE_LIMITED_MESSAGE, toErrorMessage } from './api-error';
 
 const http = (status: number, error: unknown, statusText = '') => new HttpErrorResponse({ status, error, statusText });
 
@@ -37,5 +37,10 @@ describe('toErrorMessage', () => {
       'booking-service is unavailable',
     );
     expect(toErrorMessage(new Error('Failed to fetch'))).toBe('Failed to fetch');
+  });
+
+  it('explains gateway rate limiting (429) with the JSON message or a friendly default', () => {
+    expect(toErrorMessage(http(429, { statusCode: 429, message: 'Slow down' }))).toBe('Slow down');
+    expect(toErrorMessage(http(429, '<html>429 Too Many Requests</html>'))).toBe(RATE_LIMITED_MESSAGE);
   });
 });

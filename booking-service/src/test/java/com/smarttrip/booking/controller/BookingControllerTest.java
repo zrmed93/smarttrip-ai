@@ -119,6 +119,37 @@ class BookingControllerTest {
                 .andExpect(jsonPath("$[0].aiBriefing").isEmpty());
     }
 
+    @Test
+    void nonPositiveUserIdInPathReturns400() throws Exception {
+        mockMvc.perform(get("/api/core/bookings/{userId}", -1))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Validation failed"))
+                .andExpect(jsonPath("$.errors.userId").exists());
+        verifyNoInteractions(bookingService);
+    }
+
+    @Test
+    void negativeNightsOrIdsAreRejected() throws Exception {
+        mockMvc.perform(post("/api/core/bookings")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"userId": -1, "hotelId": 0, "nights": -3}"""))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.userId").exists())
+                .andExpect(jsonPath("$.errors.hotelId").exists())
+                .andExpect(jsonPath("$.errors.nights").exists());
+        verifyNoInteractions(bookingService);
+    }
+
+    @Test
+    void malformedJsonDoesNotLeakParserDetails() throws Exception {
+        mockMvc.perform(post("/api/core/bookings")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\": "))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("Malformed or missing JSON request body"));
+    }
+
     private static BookingResponse sampleBooking() {
         return new BookingResponse(1, REF, 1, 4, "Les Orangers Garden Hotel", "Hammamet", 3,
                 new BigDecimal("480.00"), "CONFIRMED", null, false, LocalDateTime.of(2026, 12, 16, 10, 0));

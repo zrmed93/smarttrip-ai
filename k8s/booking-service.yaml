@@ -45,6 +45,9 @@ spec:
         app.kubernetes.io/part-of: smarttrip-ai
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: booking-service
           image: smarttrip/booking-service:1.0.0
@@ -110,7 +113,14 @@ spec:
             limits: { memory: 768Mi }
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: tmp # Tomcat work directory and JVM perf data
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
