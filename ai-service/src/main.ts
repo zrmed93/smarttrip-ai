@@ -9,6 +9,7 @@ import { applySecurityMiddleware } from './common/security.js';
 import { UpstreamErrorFilter } from './common/upstream-error.filter.js';
 import { APP_CONFIG, loadConfig, type AppConfig } from './config/app-config.js';
 import { METRICS_PATH, MetricsService } from './metrics/metrics.service.js';
+import { httpTracingMiddleware } from './tracing/http-tracing.js';
 
 // Local development: load ai-service/.env when present (Docker passes real env vars instead).
 try {
@@ -24,7 +25,10 @@ async function bootstrap(): Promise<void> {
   const config = app.get<AppConfig>(APP_CONFIG);
 
   // Observability first, so the request id and the timing cover everything below (security, routes, errors).
+  // The OpenTelemetry SERVER span already exists here: it is opened by the http instrumentation that
+  // src/instrumentation.ts loads with --import (see package.json "start").
   app.use(requestIdMiddleware);
+  app.use(httpTracingMiddleware);
   app.use(app.get(MetricsService).httpMiddleware());
 
   // Helmet headers + bounded JSON bodies (OWASP A05). Applies even when ai-service is called

@@ -8,6 +8,7 @@ import { HealthController } from './health.controller.js';
 import { LlmModule } from './llm/llm.module.js';
 import { MetricsModule } from './metrics/metrics.module.js';
 import { RabbitMqModule } from './rabbitmq/rabbitmq.module.js';
+import { TracingModule } from './tracing/tracing.module.js';
 import { VectorStoreModule } from './vector-store/vector-store.module.js';
 
 @Module({
@@ -16,6 +17,7 @@ import { VectorStoreModule } from './vector-store/vector-store.module.js';
     ConfigModule,
     ResilienceModule, // one circuit breaker per dependency (gemini, booking-service), reported by /health
     MetricsModule, // Prometheus metrics on GET /metrics (outside /api/ai, internal only)
+    TracingModule, // flushes OpenTelemetry spans on shutdown (the SDK itself starts in src/instrumentation.ts)
     DatabaseModule, // PostgreSQL ai_db: processed_events, and document_chunks when VECTOR_STORE=pgvector
     VectorStoreModule, // VectorStore strategy: pgvector (default) | qdrant
     LlmModule,

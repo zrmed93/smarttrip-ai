@@ -98,6 +98,15 @@ spec:
               valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_RETENTION, optional: true } }
             - name: OUTBOX_CLEANUP_INTERVAL
               valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OUTBOX_CLEANUP_INTERVAL, optional: true } }
+            # Distributed tracing; optional keys, absent = application.yml defaults (on, nothing exported).
+            - name: TRACING_ENABLED
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: TRACING_ENABLED, optional: true } }
+            - name: TRACING_EXPORT_ENABLED
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: TRACING_EXPORT_ENABLED, optional: true } }
+            - name: TRACING_SAMPLE_RATIO
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: TRACING_SAMPLE_RATIO, optional: true } }
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom: { configMapKeyRef: { name: smarttrip-config, key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, optional: true } }
             - name: JAVA_OPTS
               value: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
             - name: SERVER_SHUTDOWN

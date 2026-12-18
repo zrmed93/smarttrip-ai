@@ -50,6 +50,12 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-registry-prometheus</artifactId>
         </dependency>
+        <!-- Distributed tracing: Micrometer Tracing (OpenTelemetry bridge) + OTLP span exporter to Grafana Tempo.
+             W3C traceparent on HTTP and AMQP; traceId/spanId in the MDC of every log line. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-opentelemetry</artifactId>
+        </dependency>
         <!-- OpenAPI 3 spec + Swagger UI generated from the controllers/DTOs -->
         <dependency>
             <groupId>org.springdoc</groupId>
@@ -89,6 +95,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-resttestclient</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- In-memory span exporter: tests assert on the spans and traceparent headers that were produced -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-testing</artifactId>
             <scope>test</scope>
         </dependency>
         <!-- Integration tests against real Postgres (pgvector) + RabbitMQ containers -->

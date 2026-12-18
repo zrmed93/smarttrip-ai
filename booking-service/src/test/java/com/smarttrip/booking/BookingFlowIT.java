@@ -2,8 +2,16 @@ package com.smarttrip.booking;
 
 import com.rabbitmq.client.GetResponse;
 import com.smarttrip.booking.messaging.BookingEventPublisher;
+import com.smarttrip.booking.observability.RedactingSpanExporter;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SpanExporter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageDeliveryMode;
@@ -11,6 +19,11 @@ import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.Bean;
 import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.http.HttpStatus;
@@ -45,9 +58,15 @@ import static org.mockito.Mockito.doAnswer;
  * End-to-end: real HTTP -> Spring -> real Postgres (pgvector, seeded by /db/init.sql) -> outbox relay
  * -> real RabbitMQ. Needs Docker running. Run with: mvnw verify   (or the VS Code Testing panel).
  * The relay polls fast here so the asynchronous delivery stays quick to assert.
+ * <p>
+ * Tracing: spans are exported to an OTLP endpoint where nothing listens (the service must run fine without
+ * Tempo) and to an in-memory exporter that the tracing tests read.
  */
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "management.opentelemetry.tracing.export.otlp.endpoint=http://127.0.0.1:9/v1/traces",
+        "management.opentelemetry.tracing.export.schedule-delay=100ms",
         "smarttrip.outbox.poll-interval=100ms",
         "smarttrip.outbox.initial-backoff=200ms",
         "smarttrip.outbox.max-backoff=1s",
@@ -79,6 +98,27 @@ class BookingFlowIT {
     @Autowired private AmqpAdmin amqpAdmin;
     @Autowired private JsonMapper jsonMapper;
     @MockitoSpyBean private BookingEventPublisher bookingEvents; // real behaviour unless a test stubs it
+    private final InMemorySpanExporter spans = SpanCapture.SPANS;
+    @Autowired private ApplicationContext context;
+
+    private static final String TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+    private static final String CALLER_SPAN_ID = "00f067aa0ba902b7";
+    /** Sampled; OpenTelemetry Java also sets the W3C level 2 "random trace id" flag (03). */
+    private static final String TRACEPARENT = "^00-([0-9a-f]{32})-([0-9a-f]{16})-0[13]$";
+
+    /**
+     * Collects every exported span, through the same RedactingSpanExporter wrapper as the OTLP exporter (the bean
+     * is wrapped, hence the static reference instead of injecting the concrete type).
+     */
+    @TestConfiguration
+    static class SpanCapture {
+        static final InMemorySpanExporter SPANS = InMemorySpanExporter.create();
+
+        @Bean
+        SpanExporter capturingSpanExporter() {
+            return SPANS;
+        }
+    }
 
     @BeforeEach
     void resetState() {
@@ -88,6 +128,7 @@ class BookingFlowIT {
         amqpAdmin.purgeQueue(QUEUE, false); // also triggers topology declaration on first use
         amqpAdmin.purgeQueue(DLQ, false);
         amqpAdmin.purgeQueue(BRIEFED_QUEUE, false);
+        spans.reset();
     }
 
     @Test
@@ -329,6 +370,109 @@ class BookingFlowIT {
                 .contains("smarttrip_outbox_oldest_pending_age_seconds{application=\"booking-service\"")
                 .contains("smarttrip_outbox_published_total{application=\"booking-service\"")
                 .contains("http_server_requests_seconds_bucket{application=\"booking-service\"");
+    }
+
+    @Test
+    void oneTraceFromTheHttpRequestThroughTheOutboxToRabbitMq(CapturedOutput output) throws Exception {
+        String callerTraceparent = "00-" + TRACE_ID + "-" + CALLER_SPAN_ID + "-01";
+        EntityExchangeResult<JsonNode> response = http.post().uri("/api/core/bookings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .headers(h -> {
+                    h.set("X-Request-Id", "req-trace-1");
+                    h.set("traceparent", callerTraceparent);
+                })
+                .body(Map.of("userId", 1, "hotelId", 4, "nights", 1))
+                .exchange().expectBody(JsonNode.class).returnResult();
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.CREATED);
+        String bookingRef = response.getResponseBody().at("/booking/bookingRef").asString();
+
+        // 1. The HTTP server span continues the caller's trace and carries the X-Request-Id.
+        SpanData server = awaitSpan(s -> s.getKind() == SpanKind.SERVER && s.getTraceId().equals(TRACE_ID));
+        assertThat(server.getParentSpanId()).isEqualTo(CALLER_SPAN_ID);
+        assertThat(server.getAttributes().get(AttributeKey.stringKey("smarttrip.request_id"))).isEqualTo("req-trace-1");
+
+        // 2. The outbox row stores the server span's traceparent (the relay runs later, on another thread).
+        @SuppressWarnings("unchecked")
+        Map<String, String> stored = jsonMapper.readValue(outboxRow(bookingRef).get("headers").toString(), Map.class);
+        assertThat(stored.get("traceparent")).startsWith("00-" + TRACE_ID + "-" + server.getSpanId() + "-");
+
+        // 3. The relay publishes inside a PRODUCER span of the same trace and sends ITS traceparent.
+        Message message = rabbit.receive(QUEUE, 5_000);
+        assertThat(message).isNotNull();
+        SpanData publish = awaitSpan(s -> s.getName().equals("publish booking.confirmed") && s.getTraceId().equals(TRACE_ID));
+        assertThat(publish.getKind()).isEqualTo(SpanKind.PRODUCER);
+        assertThat(publish.getParentSpanId()).isEqualTo(server.getSpanId());
+        assertThat(publish.getAttributes().get(AttributeKey.stringKey("smarttrip.booking_ref"))).isEqualTo(bookingRef);
+        String sent = (String) message.getMessageProperties().getHeaders().get("traceparent");
+        assertThat(sent).matches(TRACEPARENT).startsWith("00-" + TRACE_ID + "-" + publish.getSpanId() + "-");
+        assertThat(message.getMessageProperties().getHeaders()).containsEntry("x-request-id", "req-trace-1");
+
+        // 4. Log lines carry the trace id next to the request id.
+        assertThat(output.getAll()).contains("[req=req-trace-1 trace=" + TRACE_ID + "]");
+    }
+
+    @Test
+    void bookingBriefedConsumerSpanContinuesAiServicesTrace() throws Exception {
+        String bookingRef = postBooking(Map.of("userId", 1, "hotelId", 1, "nights", 1), null)
+                .getResponseBody().at("/booking/bookingRef").asString();
+        String aiServiceSpanId = "b7ad6b7169203331";
+
+        MessageProperties props = new MessageProperties();
+        props.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        props.setMessageId(UUID.randomUUID().toString());
+        props.setHeader("eventType", "BookingBriefed");
+        props.setHeader("x-request-id", "req-briefed-9");
+        props.setHeader("traceparent", "00-" + TRACE_ID + "-" + aiServiceSpanId + "-01");
+        String body = "{\"eventId\":\"" + UUID.randomUUID() + "\",\"bookingRef\":\"" + bookingRef
+                + "\",\"briefing\":\"### Packing list\\n- Sunscreen for Ahmed\"}";
+        rabbit.send(EXCHANGE, "booking.briefed", new Message(body.getBytes(StandardCharsets.UTF_8), props));
+        awaitTrue(() -> briefingOf(bookingRef) != null);
+
+        SpanData consume = awaitSpan(s -> s.getKind() == SpanKind.CONSUMER && s.getTraceId().equals(TRACE_ID));
+        assertThat(consume.getParentSpanId()).isEqualTo(aiServiceSpanId);
+        assertThat(consume.getAttributes().get(AttributeKey.stringKey("smarttrip.outcome"))).isEqualTo("processed");
+        assertThat(consume.getAttributes().get(AttributeKey.stringKey("smarttrip.booking_ref"))).isEqualTo(bookingRef);
+        assertThat(consume.getAttributes().get(AttributeKey.stringKey("smarttrip.request_id"))).isEqualTo("req-briefed-9");
+        assertThat(consume.getAttributes().toString()).doesNotContain("Sunscreen", "Ahmed");
+    }
+
+    @Test
+    void exportedSpansNeverContainRequestTextAndActuatorCallsAreNotExported() throws Exception {
+        String secret = "my-passport-number-X1234567";
+        EntityExchangeResult<String> bad = http.post().uri("/api/core/bookings")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("X-Request-Id", "req-leak-1")
+                .body("{\"userId\": 1, \"note\": \"" + secret + "\", ")
+                .exchange().expectBody(String.class).returnResult();
+        assertThat(bad.getStatus()).isEqualTo(HttpStatus.BAD_REQUEST);
+        http.get().uri("/actuator/health").exchange();
+
+        SpanData server = awaitSpan(s -> "req-leak-1".equals(s.getAttributes().get(AttributeKey.stringKey("smarttrip.request_id"))));
+        assertThat(server.getStatus().getDescription()).isEmpty();
+        Thread.sleep(300); // one more export round for the actuator span, had it been exported
+        List<SpanData> all = spans.getFinishedSpanItems();
+        assertThat(all.toString()).doesNotContain(secret);
+        assertThat(all).noneMatch(s -> String.valueOf(s.getAttributes().get(AttributeKey.stringKey("http.url"))).startsWith("/actuator"));
+    }
+
+    @Test
+    void everySpanExporterIsRedactingAndAnUnreachableCollectorChangesNothing() {
+        // The OTLP exporter targets a port where nothing listens; every other test in this class still passes.
+        assertThat(context.getBeansOfType(SpanExporter.class).values())
+                .allSatisfy(e -> assertThat(e).isInstanceOf(RedactingSpanExporter.class))
+                .anySatisfy(e -> assertThat(((RedactingSpanExporter) e).delegate()).isInstanceOf(OtlpHttpSpanExporter.class));
+        assertThat(postBooking(Map.of("userId", 1, "hotelId", 4, "nights", 1), null).getStatus()).isEqualTo(HttpStatus.CREATED);
+    }
+
+    private SpanData awaitSpan(java.util.function.Predicate<SpanData> match) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            var found = spans.getFinishedSpanItems().stream().filter(match).findFirst();
+            if (found.isPresent()) return found.get();
+            Thread.sleep(100);
+        }
+        throw new AssertionError("no matching span within 10s in " + spans.getFinishedSpanItems().stream()
+                .map(s -> s.getName() + "/" + s.getKind()).toList());
     }
 
     private EntityExchangeResult<JsonNode> postBooking(Map<String, Object> body, String requestId) {

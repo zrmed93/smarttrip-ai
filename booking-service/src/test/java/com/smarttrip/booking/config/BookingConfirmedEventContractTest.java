@@ -1,5 +1,6 @@
 package com.smarttrip.booking.config;
 
+import com.smarttrip.booking.observability.OutboxTracing;
 import com.smarttrip.booking.entity.OutboxEvent;
 import com.smarttrip.booking.event.BookingConfirmedEvent;
 import com.smarttrip.booking.messaging.BookingEventPublisher;
@@ -110,7 +111,7 @@ class BookingConfirmedEventContractTest {
     private Message publish(BookingConfirmedEvent event) {
         OutboxEventRepository repository = mock(OutboxEventRepository.class);
         when(repository.save(any(OutboxEvent.class))).thenAnswer(inv -> inv.getArgument(0));
-        new BookingEventPublisher(new OutboxWriter(repository, jsonMapper), PROPS).bookingConfirmed(event);
+        new BookingEventPublisher(new OutboxWriter(repository, jsonMapper, OutboxTracing.noop()), PROPS).bookingConfirmed(event);
 
         ArgumentCaptor<OutboxEvent> row = ArgumentCaptor.forClass(OutboxEvent.class);
         verify(repository).save(row.capture());
@@ -119,6 +120,6 @@ class BookingConfirmedEventContractTest {
         assertThat(row.getValue().getRoutingKey()).isEqualTo("booking.confirmed");
         assertThat(row.getValue().getAggregateRef()).isEqualTo(event.bookingRef().toString());
 
-        return new OutboxRelay(repository, mock(RabbitTemplate.class), PROPS, OUTBOX, jsonMapper, new SimpleMeterRegistry()).toMessage(row.getValue());
+        return new OutboxRelay(repository, mock(RabbitTemplate.class), PROPS, OUTBOX, jsonMapper, new SimpleMeterRegistry(), OutboxTracing.noop()).toMessage(row.getValue());
     }
 }

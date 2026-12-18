@@ -4,9 +4,14 @@ import com.rabbitmq.client.Channel;
 import com.smarttrip.booking.event.BookingBriefedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
 import com.smarttrip.booking.observability.RequestId;
+import com.smarttrip.booking.observability.TestTracing;
 import com.smarttrip.booking.service.BookingBriefingService.Outcome;
 import com.smarttrip.booking.service.BookingBriefingService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.sdk.trace.data.SpanData;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import org.junit.jupiter.api.AfterAll;
@@ -51,7 +56,7 @@ class BookingBriefedListenerTest {
     void setUp() {
         Validator validator = VALIDATORS.getValidator();
         meterRegistry = new SimpleMeterRegistry();
-        listener = new BookingBriefedListener(briefingService, JsonMapper.builder().build(), validator, meterRegistry, 1);
+        listener = new BookingBriefedListener(briefingService, JsonMapper.builder().build(), validator, meterRegistry, Tracer.NOOP, 1);
     }
 
     @AfterAll
@@ -179,6 +184,53 @@ class BookingBriefedListenerTest {
 
         assertThat(seen.get()).isNull();
         verify(channel).basicAck(TAG, false);
+    }
+
+    @Test
+    void tagsTheConsumerSpanWithIdsAndOutcomeButNotTheBriefing() throws Exception {
+        TestTracing tracing = new TestTracing();
+        BookingBriefedListener traced = new BookingBriefedListener(briefingService, JsonMapper.builder().build(),
+                VALIDATORS.getValidator(), meterRegistry, tracing.tracer, 1);
+        when(briefingService.applyBriefing(any())).thenReturn(Outcome.UPDATED);
+        UUID ref = UUID.randomUUID();
+        Message message = message(validJson(ref));
+        message.getMessageProperties().setHeader(RequestId.AMQP_HEADER, "req-span-1");
+
+        SpanData span = consumeInSpan(tracing, traced, message);
+
+        String attributes = span.getAttributes().asMap().toString();
+        assertThat(attributes).contains("smarttrip.outcome=processed", "smarttrip.booking_ref=" + ref,
+                "smarttrip.event_id=11111111-1111-4111-8111-111111111111", "smarttrip.request_id=req-span-1");
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.UNSET);
+        assertThat(TestTracing.allText(java.util.List.of(span))).doesNotContain("Sunscreen", "Packing");
+    }
+
+    @Test
+    void deadLetteredMessagesMarkTheConsumerSpanFailed() throws Exception {
+        TestTracing tracing = new TestTracing();
+        BookingBriefedListener traced = new BookingBriefedListener(briefingService, JsonMapper.builder().build(),
+                VALIDATORS.getValidator(), meterRegistry, tracing.tracer, 1);
+
+        SpanData span = consumeInSpan(tracing, traced, message("{\"briefing\":\"Ahmed's private note"));
+
+        assertThat(span.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
+        assertThat(span.getAttributes().asMap().toString()).contains("smarttrip.outcome=malformed", "error.type=MalformedJson");
+        assertThat(TestTracing.allText(java.util.List.of(span))).doesNotContain("Ahmed");
+    }
+
+    /** Runs the listener inside a CONSUMER span, as the listener container's observation does. */
+    private static SpanData consumeInSpan(TestTracing tracing, BookingBriefedListener listener, Message message) throws Exception {
+        Span span = tracing.tracer.spanBuilder().name("smarttrip.booking.briefed receive").kind(Span.Kind.CONSUMER).start();
+        try (Tracer.SpanInScope ignored = tracing.tracer.withSpan(span)) {
+            listener.onMessage(message, mockChannel());
+        } finally {
+            span.end();
+        }
+        return tracing.named("smarttrip.booking.briefed receive");
+    }
+
+    private static Channel mockChannel() {
+        return org.mockito.Mockito.mock(Channel.class);
     }
 
     private double consumed(String outcome) {

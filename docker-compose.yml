@@ -43,6 +43,16 @@ x-rabbitmq-env: &rabbitmq-env
   RABBITMQ_USER: ${RABBITMQ_USER:-smarttrip}
   RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-smarttrip}
 
+# Distributed tracing (OpenTelemetry, OTLP/HTTP). Spans go to Tempo, which runs only with the
+# "observability" profile. Without it the services still work and still put trace ids in their logs:
+# the exporter drops spans after a bounded timeout (booking-service logs a throttled export error;
+# set TRACING_EXPORT_ENABLED=false to silence it).
+x-tracing-env: &tracing-env
+  TRACING_ENABLED: ${TRACING_ENABLED:-true}
+  TRACING_EXPORT_ENABLED: ${TRACING_EXPORT_ENABLED:-true}
+  TRACING_SAMPLE_RATIO: ${TRACING_SAMPLE_RATIO:-1.0}
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-http://tempo:4318/v1/traces}
+
 services:
   # ---------------------------------------------------------------------------
   # PostgreSQL 16 + pgvector: ONE server, TWO isolated databases (database-per-service)
@@ -140,7 +150,7 @@ services:
     restart: unless-stopped
     <<: *hardened
     environment:
-      <<: *rabbitmq-env
+      <<: [*rabbitmq-env, *tracing-env]
       DB_HOST: postgres
       DB_PORT: 5432
       DB_NAME: booking_db
@@ -177,7 +187,8 @@ services:
     restart: unless-stopped
     <<: *hardened
     environment:
-      <<: *rabbitmq-env
+      <<: [*rabbitmq-env, *tracing-env]
+      OTEL_LOG_LEVEL: ${OTEL_LOG_LEVEL:-none}
       PORT: 3000
       # text | json (one JSON object per line); both carry the X-Request-Id.
       LOG_FORMAT: ${LOG_FORMAT:-text}
@@ -278,7 +289,9 @@ services:
   # Observability (optional, profile "observability"):
   #   docker compose --profile observability up -d
   #   Prometheus  http://localhost:9090   (targets, alerts)
-  #   Grafana     http://localhost:3001   (dashboard "SmartTrip overview", anonymous read-only)
+  #   Grafana     http://localhost:3001   (dashboard "SmartTrip overview", anonymous read-only;
+  #                                        traces in Explore -> Tempo)
+  #   Tempo       http://localhost:3200   (trace store, OTLP/HTTP in on :4318)
   # Prometheus scrapes on the internal network: booking-service:8080/actuator/prometheus,
   # ai-service:3000/metrics and rabbitmq:15692 (rabbitmq_prometheus plugin, on in the official image).
   # None of those endpoints is published on the host or routed by the gateway.
@@ -293,6 +306,8 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-7d}
+      # Tempo's metrics-generator pushes service-graph and span metrics here (internal network only).
+      - --web.enable-remote-write-receiver
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -304,6 +319,26 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
+    networks:
+      - smarttrip
+
+  # Grafana Tempo (single binary, local storage): trace backend for both services.
+  #   Grafana -> Explore -> Tempo; search by span.smarttrip.request_id = "<X-Request-Id>".
+  # Receives OTLP/HTTP on 4318 (published on loopback for services run outside compose) and serves the
+  # query API on 3200. The image is distroless (no shell, no wget), so it has no healthcheck.
+  tempo:
+    image: grafana/tempo:3.0.0
+    container_name: smarttrip-tempo
+    profiles: ["observability"]
+    restart: unless-stopped
+    <<: *hardened
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      - "127.0.0.1:${TEMPO_HOST_PORT:-3200}:3200"
+      - "127.0.0.1:${TEMPO_OTLP_HOST_PORT:-4318}:4318"
     networks:
       - smarttrip
 
@@ -333,6 +368,8 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+      tempo:
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
       interval: 15s
@@ -348,6 +385,7 @@ volumes:
   qdrant_data:
   prometheus_data:
   grafana_data:
+  tempo_data:
 
 networks:
   smarttrip:

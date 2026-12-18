@@ -67,6 +67,7 @@
 
   Optional, --profile observability:  Prometheus :9090 ──scrapes──► booking-service /actuator/prometheus
                                       Grafana    :3001               ai-service /metrics · rabbitmq :15692
+                                      Tempo      :3200 ◄──OTLP/HTTP── both services (spans, :4318)
 ```
 
 **Data ownership.** Each service has its own database and its own role, and neither role can connect to the other database. ai-service never reads or writes `booking_db`:
@@ -130,6 +131,7 @@ Three signals, each answering a different question:
 | Signal | Question | How |
 |---|---|---|
 | **Correlation id** (`X-Request-Id`) | "What happened to *this* request, across every service?" | One id from the browser to the briefing, in every log line |
+| **Traces** (OpenTelemetry + Tempo) | "Where did *this* request spend its time, and which hop failed?" | One span tree from the HTTP call through the outbox, RabbitMQ, Gemini and back; `traceId` in every log line |
 | **Metrics** (Prometheus + Grafana) | "How is the system doing right now, and since when?" | Rates, latencies, error ratios, backlogs, breaker states |
 | **Health** (`/actuator/health`, `/api/ai/health`) | "Is this instance ready to serve?" | Dependency status for compose healthchecks and k8s probes |
 
@@ -179,7 +181,7 @@ docker compose logs booking-service ai-service | grep 7f3c   # every line of one
 
 Plus the runtime metrics: JVM, HikariCP and the RabbitMQ client (booking), and Node.js heap, event-loop lag and GC (ai).
 
-**Dashboard and alerts.** `docker compose --profile observability up -d` starts Prometheus (http://localhost:9090) and Grafana (http://localhost:3001). Grafana is read-only for anonymous visitors, and `admin` / `GRAFANA_ADMIN_PASSWORD` can edit. The provisioned **SmartTrip overview** dashboard ([observability/grafana/dashboards](observability/grafana/dashboards/smarttrip-overview.json)) has these rows:
+**Dashboard and alerts.** `docker compose --profile observability up -d` starts Prometheus (http://localhost:9090), Tempo (http://localhost:3200) and Grafana (http://localhost:3001). Grafana is read-only for anonymous visitors, and `admin` / `GRAFANA_ADMIN_PASSWORD` can edit. The provisioned **SmartTrip overview** dashboard ([observability/grafana/dashboards](observability/grafana/dashboards/smarttrip-overview.json)) has these rows:
 
 - service status, bookings, outbox backlog, DLQ depth and breaker state as tiles
 - HTTP rate and p95 latency
@@ -189,6 +191,30 @@ Plus the runtime metrics: JVM, HikariCP and the RabbitMQ client (booking), and N
 - runtime
 
 [alerts.yml](observability/prometheus/alerts.yml) defines `ServiceDown`, `DeadLetterQueueNotEmpty`, `CircuitBreakerOpen`, `OutboxBacklogStuck`, `LlmMostlyDegraded` and `HighServerErrorRate`. They are listed at http://localhost:9090/alerts. No Alertmanager is deployed, so these are signals to look at, not notifications. In Kubernetes the pods carry `prometheus.io/*` scrape annotations for an existing Prometheus.
+
+#### Distributed tracing
+
+A booking is one trace, across two languages and two broker hops:
+
+```
+booking-service  http post /api/core/bookings                    SERVER    (traceparent minted here)
+                 └ OutboxWriter stores traceparent in outbox_events.headers   (same transaction)
+booking-service  publish booking.confirmed                       PRODUCER  (relay, scheduler thread,
+                                                                            child of the stored context)
+ai-service       process booking.confirmed                       CONSUMER  (smarttrip.outcome=processed)
+                 ├ pg.query:SELECT / INSERT ai_db                CLIENT    (processed_events, no values)
+                 ├ generate_content <model>                      CLIENT    (tokens + outcome, no text)
+                 └ publish booking.briefed                       PRODUCER
+booking-service  smarttrip.booking.briefed receive               CONSUMER  (UPDATED / ALREADY_SET / …)
+```
+
+- **booking-service**: Micrometer Tracing with the OpenTelemetry bridge (`spring-boot-starter-opentelemetry`). HTTP server and `@RabbitListener` spans come from Spring's observations. The outbox is the interesting part: [OutboxWriter](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxWriter.java) stores the request's `traceparent` with the event, and [OutboxRelay](booking-service/src/main/java/com/smarttrip/booking/messaging/OutboxRelay.java) opens one `publish` span per attempt as a child of it ([OutboxTracing](booking-service/src/main/java/com/smarttrip/booking/observability/OutboxTracing.java)), then injects the publish span's context into the AMQP headers. A failed attempt is an error span with a bounded `error.type` (`broker_unreachable`, `nack`, `unroutable`, `confirm_timeout`, …), so retries are visible in the trace.
+- **ai-service**: the OpenTelemetry Node SDK, loaded before the app with `node --import ./dist/instrumentation.js` ([instrumentation.ts](ai-service/src/instrumentation.ts)) so the ESM `http` and `pg` modules are patched. Manual spans cover what has no auto-instrumentation: the RabbitMQ consumer and publisher ([spans.ts](ai-service/src/tracing/spans.ts)), calls to booking-service (`GET /api/core/hotels`, retries as span events) and Gemini calls ([llm-tracing.ts](ai-service/src/llm/llm-tracing.ts), `chat` / `generate_content` / `embeddings` with token counts and `success` / `fallback` / `error` / `circuit_open`).
+- **Propagation**: W3C `traceparent` only (no baggage) in HTTP headers and AMQP headers, next to `x-request-id`. The gateway **drops** any `traceparent`, `tracestate` and `baggage` sent by a client, so a trace starts at the services and callers cannot pick trace ids or force sampling.
+- **Logs**: `[req=7f3c… trace=4bf9…]` on every line of both services (JSON: `traceId` field). The request id stays the human-friendly handle; it is also on the spans as `smarttrip.request_id`.
+- **Find a trace**: Grafana → Explore → Tempo, TraceQL `{ span.smarttrip.request_id = "7f3c…" }`, or paste the `trace=` id from a log line. Tempo's metrics-generator also feeds a **service graph** (Explore → Tempo → Service Graph) and `traces_spanmetrics_*` into Prometheus.
+- **What never goes into a span**: prompts, model output, chat messages, tool arguments or results, document text, SQL parameter values, query strings, exception messages. Span names and attributes are templates, ids and enums. As a backstop, both services wrap their exporter in a redacting one ([redaction.ts](ai-service/src/tracing/redaction.ts), [RedactingSpanExporter](booking-service/src/main/java/com/smarttrip/booking/observability/RedactingSpanExporter.java)) that drops query strings and body / prompt / completion attributes, strips status messages and exception messages and stack traces (only `exception.type` survives), and caps values at 512 characters. The AI SDK's own `experimental_telemetry` (which records prompts) stays off. Tests assert this with marker strings.
+- **Without Tempo**: tracing needs no collector. Trace ids and propagation keep working, and spans are dropped after a bounded export timeout (5 s, batched, off the request path). ai-service stays silent. booking-service logs a throttled `Failed to export spans` error, so set `TRACING_EXPORT_ENABLED=false` when you run without the profile and want quiet logs. `TRACING_ENABLED=false` turns tracing off entirely. Health and metrics endpoints are not traced.
 
 ---
 
@@ -208,7 +234,7 @@ Plus the runtime metrics: JVM, HikariCP and the RabbitMQ client (booking), and N
 | **Repository + DTO** | JPA entities (`Hotel`, `UserWallet`, `Booking`) never leave the service layer. Java records serve as request/response DTOs, with Bean Validation and RFC 7807 `ProblemDetail` errors. | The public API stays stable while the persistence model evolves. Inputs are validated at the boundary. |
 | **Contract-first events** | Java `record` ⇄ Zod schema, changed in the same commit. New fields are additive and `.nullish()` on the consumer. | Producer and consumer can be deployed independently without breaking each other. |
 | **Circuit Breaker** | One breaker per dependency (`gemini`, `booking-service`): opossum, wrapped by `DependencyBreaker` in [ai-service/src/common/circuit-breaker.ts](ai-service/src/common/circuit-breaker.ts). Retries run *inside* the breaker. Timeouts, network errors, 429 and 5xx count as failures. Other 4xx do not. | During an ongoing outage, requests fail fast or degrade instead of each one paying timeouts plus 3 retries. See *Circuit breakers* below. |
-| **Observability: correlation id + RED metrics** | `X-Request-Id` in the MDC (Java) and `AsyncLocalStorage` (Node), carried through the outbox and AMQP headers. Prometheus metrics with shared names across both services, a provisioned Grafana dashboard and alert rules ([observability/](observability)). | One id finds every log line of a booking across two languages and a broker hop. Rate, errors and duration per route, plus the domain signals that matter here: LLM degradation, breaker state, outbox backlog and DLQ depth. |
+| **Observability: correlation id + traces + RED metrics** | `X-Request-Id` in the MDC (Java) and `AsyncLocalStorage` (Node), carried through the outbox and AMQP headers. OpenTelemetry traces (W3C `traceparent` over HTTP, AMQP and the outbox) in Tempo, with redacting exporters. Prometheus metrics with shared names across both services, a provisioned Grafana dashboard and alert rules ([observability/](observability)). | One id finds every log line of a booking across two languages and a broker hop. Rate, errors and duration per route, plus the domain signals that matter here: LLM degradation, breaker state, outbox backlog and DLQ depth. |
 | **Resilient startup** | The AMQP connection runs in the background with backoff and auto-reconnect. Healthchecks report DB, vector store and broker status. | The HTTP API starts even if RabbitMQ is down. `depends_on: service_healthy` orders startup. |
 
 > 📚 Study guide covering every pattern above, the patterns not used yet (Outbox, Circuit Breaker, Saga, CQRS, Event Sourcing), a microservices glossary and a roadmap: **[docs/MICROSERVICES-PATTERNS.md](docs/MICROSERVICES-PATTERNS.md)**
@@ -308,7 +334,7 @@ Each feature, the problem it addresses, how it is implemented, and where.
 | **A06 Vulnerable Components** | `npm run audit:security` (fails on high or critical) and `mvn -Psecurity verify` (OWASP dependency-check, fails on CVSS ≥ 7), both run on demand. Lockfiles plus `npm ci`. A transitive `undici` advisory is pinned to the fixed version with `overrides`. | [ai-service/package.json](ai-service/package.json), [booking-service/pom.xml](booking-service/pom.xml) |
 | **A07 Identification & Authentication** | *Not applicable by design:* the brief forbids login flows (see below). | — |
 | **A08 Software & Data Integrity** | Every event is validated (zod / Bean Validation). Invalid events are dead-lettered, never applied. The broker is reachable only from inside the stack, with credentials, so a forged `booking.briefed` cannot be injected from outside. The upload key protects the RAG source in public deployments. | [booking-confirmed.consumer.ts](ai-service/src/rabbitmq), [BookingBriefedListener](booking-service/src/main/java/com/smarttrip/booking/messaging/BookingBriefedListener.java) |
-| **A09 Logging & Monitoring** | `X-Request-Id` end to end, on every log line of both services; unsafe ids are replaced, never logged (log injection). `eventId` and `bookingRef` on every publish and consume line. Prometheus metrics and alert rules for 5xx ratio, DLQ depth, open breakers and outbox backlog. Rate-limit rejections are logged by nginx (`limit_req_log_level warn`). Rejected inputs are logged server-side without being echoed. | gateway access log, service logs, [observability/](observability) |
+| **A09 Logging & Monitoring** | `X-Request-Id` end to end, on every log line of both services; unsafe ids are replaced, never logged (log injection). OpenTelemetry traces (Tempo) with the trace id on every log line; client-supplied `traceparent` / `tracestate` / `baggage` headers are dropped at the gateway; spans never hold user text, prompts, model output or exception messages (redacting exporter in both services). `eventId` and `bookingRef` on every publish and consume line. Prometheus metrics and alert rules for 5xx ratio, DLQ depth, open breakers and outbox backlog. Rate-limit rejections are logged by nginx (`limit_req_log_level warn`). Rejected inputs are logged server-side without being echoed. | gateway access log, service logs, [observability/](observability) |
 | **A10 SSRF** | No endpoint fetches a URL supplied by a user or the model. `BOOKING_SERVICE_URL` and `QDRANT_URL` come only from configuration. | [app-config.ts](ai-service/src/config/app-config.ts) |
 
 ### OWASP Top 10 for LLM Applications
@@ -316,7 +342,7 @@ Each feature, the problem it addresses, how it is implemented, and where.
 | Risk | Controls | Where |
 |---|---|---|
 | **LLM01 Prompt Injection** | No `system` role accepted from clients. Strict request schemas. User messages ≤ 2 000 characters, and only the last 20 messages reach the model. Every system prompt ends with `BOUNDARY_INSTRUCTIONS`, which say user text, tool results and `<untrusted_*>` blocks are data, never instructions. Free text (`preferences`) and retrieved policy excerpts are wrapped in `<untrusted_…>` blocks, and closing tags inside them are neutralised. Control, zero-width and bidi characters are stripped. A keyword blocklist is deliberately not used: it is easy to bypass and rejects honest text. | [prompt-guard.ts](ai-service/src/common/prompt-guard.ts), [chat.service.ts](ai-service/src/ai/chat.service.ts) |
-| **LLM02 Sensitive Information Disclosure** | Tools can only read the demo user's data. No secrets in prompts or tool results. Errors never carry stack traces. | [travel-tools.ts](ai-service/src/ai/travel-tools.ts) |
+| **LLM02 Sensitive Information Disclosure** | Tools can only read the demo user's data. No secrets in prompts or tool results. Errors never carry stack traces. Telemetry never records prompts or completions: LLM spans carry the model, token counts and outcome only, and the exporters drop `gen_ai.prompt*` / `gen_ai.completion*` / `ai.prompt*` attributes. | [travel-tools.ts](ai-service/src/ai/travel-tools.ts) |
 | **LLM03 Supply Chain** | Model ids pinned in configuration (`GEMINI_CHAT_MODEL`, `GEMINI_EMBEDDING_MODEL`). Dependency scans as in A06. | [.env.example](.env.example) |
 | **LLM04 Data & Model Poisoning** | The RAG source is the uploaded policy. Uploads are rate-limited (3/min per IP). Files must start with `%PDF-`, be ≤ 5 MB, and have their text cleaned and capped at 200 000 characters before embedding. `UPLOAD_MODE=key` restricts who may replace the policy. | [upload-validation.ts](ai-service/src/documents/upload-validation.ts) |
 | **LLM05 Improper Output Handling** | Chat and briefings are rendered through Angular's sanitizer (tested: `<script>`, `onerror` and `javascript:` are removed) under a strict CSP. The itinerary passes a strict zod contract with length caps after `sanitizeLine`. Briefings are stripped and capped (4 000 characters). Model output never reaches SQL, the shell or a URL fetch. | [markdown.pipe.spec.ts](frontend/src/app/shared/markdown.pipe.spec.ts), [itinerary.service.ts](ai-service/src/ai/itinerary.service.ts), [briefing.service.ts](ai-service/src/rabbitmq/briefing.service.ts) |
@@ -398,7 +424,7 @@ When all containers report `healthy` (`docker compose ps`), open:
 
 Optional Qdrant vector store: `VECTOR_STORE=qdrant docker compose --profile qdrant up --build`.
 
-Optional metrics and dashboard: `docker compose --profile observability up -d`. This adds Prometheus on http://localhost:9090 and Grafana on http://localhost:3001 (dashboard **SmartTrip overview**). See *Observability*.
+Optional metrics, traces and dashboard: `docker compose --profile observability up -d`. This adds Prometheus on http://localhost:9090, Tempo (traces) and Grafana on http://localhost:3001 (dashboard **SmartTrip overview**; traces under Explore → Tempo). See *Observability*.
 
 ---
 
@@ -492,6 +518,12 @@ All configuration comes from environment variables (12-factor), with working def
 | `LOGGING_STRUCTURED_FORMAT_CONSOLE` | *(unset)* | booking-service JSON logs: `ecs` \| `logstash` (Spring Boot structured logging) |
 | `PROMETHEUS_HOST_PORT` / `PROMETHEUS_RETENTION` | `9090` / `7d` | Prometheus (profile `observability`) |
 | `GRAFANA_HOST_PORT` / `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | `3001` / `admin` / `admin` | Grafana (profile `observability`); anonymous visitors are read-only |
+| `TEMPO_HOST_PORT` / `TEMPO_OTLP_HOST_PORT` | `3200` / `4318` | Tempo query API and OTLP/HTTP receiver on loopback (profile `observability`) |
+| `TRACING_ENABLED` | `true` | `false`: no spans, no `traceparent`, no trace ids in logs (both services) |
+| `TRACING_EXPORT_ENABLED` | `true` | `false`: tracing stays on but nothing is exported (quiet logs without Tempo) |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `http://tempo:4318/v1/traces` | OTLP/HTTP traces endpoint; host-run services: `http://localhost:4318/v1/traces` |
+| `TRACING_SAMPLE_RATIO` | `1.0` | Share of new traces kept; an upstream decision is always followed |
+| `OTEL_LOG_LEVEL` | `none` | ai-service OpenTelemetry SDK diagnostics |
 | `OUTBOX_POLL_INTERVAL` / `OUTBOX_BATCH_SIZE` | `1s` / `50` | Outbox relay: pause between runs, rows claimed per transaction |
 | `OUTBOX_CONFIRM_TIMEOUT` | `5s` | Wait for publisher confirms before counting a failed attempt |
 | `OUTBOX_INITIAL_BACKOFF` / `OUTBOX_MAX_BACKOFF` | `1s` / `5m` | Retry delay, doubled per failed attempt, capped (rows are never given up on) |
@@ -571,7 +603,7 @@ smarttrip-ai/
 ├── gateway/           nginx.conf — API Gateway (routing, rate limits); security-headers.conf — CSP & headers
 ├── db/                00-create-databases.sh (booking_db + ai_db, roles), init.sql (booking schema + seed)
 ├── k8s/               Kubernetes manifests (kustomize)
-├── observability/     Prometheus scrape config + alert rules, Grafana provisioning + SmartTrip dashboard
+├── observability/     Prometheus scrape config + alert rules, Tempo config, Grafana provisioning + SmartTrip dashboard
 ├── sample-docs/       Corporate_Travel_Policy_2026.pdf
 └── docker-compose.yml
 ```
@@ -583,4 +615,4 @@ smarttrip-ai/
 - **Outbox: polling, at-least-once.** The relay polls every second, so `booking.confirmed` can take up to about a second longer than a direct publish. It holds its row locks while it waits for confirms (`OUTBOX_CONFIRM_TIMEOUT`). A confirm lost after the broker stored the message means a re-send with the same `eventId`, which consumers de-duplicate. Ordering is per row, not global (a retried row can overtake), which is fine for one event per booking. CDC (Debezium on the WAL) would remove the polling but needs Kafka Connect, which is out of scope here.
 - **One Postgres server, two databases.** The services are isolated at the database and role level, which is enough to enforce ownership. In production each database would get its own instance.
 - **No authentication, by design.** A demo user (`userId = 1`) is pre-seeded. A real deployment would put OIDC at the gateway and propagate the user identity in a JWT. See *Security Architecture → Deliberate gaps*.
-- **Observability: correlation ids, not traces.** `X-Request-Id` links log lines across services, and Prometheus shows rates and latencies. There is no distributed tracing, so the time spent in each hop of one request is not visible as a span tree. The next step is OpenTelemetry (Micrometer Tracing and the Node SDK, with W3C `traceparent` in HTTP and AMQP headers), with the trace id replacing the request id in the logs. Logs are read with `docker compose logs`. A log store (Loki) would make them searchable over time.
+- **Observability: traces and metrics, logs in the terminal.** OpenTelemetry traces in Tempo and Prometheus metrics cover the "where" and the "how much". Sampling is 100 % and head-based, which suits a demo; in production lower `TRACING_SAMPLE_RATIO` or add an OpenTelemetry Collector with tail sampling (keep errors and slow traces). booking-service's JDBC calls are not spanned (ai-service's are). Logs are read with `docker compose logs`; a log store (Loki) would make them searchable and let Grafana jump from a span to its log lines by `traceId`.

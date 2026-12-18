@@ -39,4 +39,6 @@ EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
   CMD wget -qO- http://127.0.0.1:3000/api/ai/health || exit 1
 
-CMD ["node", "dist/main.js"]
+# --import loads the OpenTelemetry bootstrap (ESM loader hook + SDK) before the application.
+# Export is controlled by OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / TRACING_* (see src/tracing/tracing-settings.ts).
+CMD ["node", "--import", "./dist/instrumentation.js", "dist/main.js"]

@@ -3,10 +3,14 @@ package com.smarttrip.booking.messaging;
 import com.smarttrip.booking.config.MessagingProperties;
 import com.smarttrip.booking.config.OutboxProperties;
 import com.smarttrip.booking.entity.OutboxEvent;
+import com.smarttrip.booking.observability.OutboxTracing;
 import com.smarttrip.booking.observability.RequestId;
+import com.smarttrip.booking.observability.Spans;
 import com.smarttrip.booking.repository.OutboxEventRepository;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpConnectException;
@@ -45,6 +49,10 @@ import java.util.concurrent.TimeoutException;
  * <p>
  * Metrics: smarttrip_outbox_published_total and smarttrip_outbox_publish_failures_total (per attempt; the
  * backlog gauges are in OutboxBacklogMetrics). Per-row log lines carry the row's stored request id.
+ * <p>
+ * Tracing: each attempt is a PRODUCER span "publish &lt;routingKey&gt;" in the trace of the request that
+ * wrote the row (stored traceparent), ended with the confirm outcome; the message carries the span's own
+ * traceparent (see OutboxTracing). Per-row log lines are written inside it, so they carry its traceId.
  */
 @Component
 public class OutboxRelay {
@@ -58,16 +66,18 @@ public class OutboxRelay {
     private final MessagingProperties messaging;
     private final OutboxProperties props;
     private final JsonMapper jsonMapper;
+    private final OutboxTracing tracing;
     private final Counter publishedCounter;
     private final Counter failureCounter;
 
     public OutboxRelay(OutboxEventRepository repository, RabbitTemplate rabbitTemplate, MessagingProperties messaging,
-                       OutboxProperties props, JsonMapper jsonMapper, MeterRegistry meterRegistry) {
+                       OutboxProperties props, JsonMapper jsonMapper, MeterRegistry meterRegistry, OutboxTracing tracing) {
         this.repository = repository;
         this.rabbitTemplate = rabbitTemplate;
         this.messaging = messaging;
         this.props = props;
         this.jsonMapper = jsonMapper;
+        this.tracing = tracing;
         this.publishedCounter = Counter.builder("smarttrip.outbox.published")
                 .description("Outbox events confirmed by RabbitMQ and marked published")
                 .register(meterRegistry);
@@ -88,17 +98,22 @@ public class OutboxRelay {
         List<InFlight> inFlight = new ArrayList<>(batch.size());
         for (int i = 0; i < batch.size(); i++) {
             OutboxEvent row = batch.get(i);
+            Map<String, String> stored = storedHeaders(row);
+            Span span = tracing.startPublishSpan(row, stored, messaging.exchange(), RequestId.sanitize(stored.get(RequestId.AMQP_HEADER)));
             CorrelationData correlation = new CorrelationData(row.getEventId().toString());
-            try {
-                rabbitTemplate.send(messaging.exchange(), row.getRoutingKey(), toMessage(row), correlation);
-                inFlight.add(new InFlight(row, correlation));
+            try (Tracer.SpanInScope ignored = tracing.inScope(span)) {
+                Message message = toMessage(row);
+                tracing.injectInto(span, message.getMessageProperties());
+                rabbitTemplate.send(messaging.exchange(), row.getRoutingKey(), message, correlation);
+                inFlight.add(new InFlight(row, correlation, span));
             } catch (AmqpConnectException ex) {
                 // Broker unreachable: the rest of the batch would fail the same way, so don't try each one.
-                String error = "broker unreachable: " + rootMessage(ex);
-                batch.subList(i, batch.size()).forEach(r -> fail(r, error));
+                Failure failure = new Failure("broker_unreachable", "broker unreachable: " + rootMessage(ex));
+                fail(row, failure, span);
+                batch.subList(i + 1, batch.size()).forEach(r -> fail(r, failure, null));
                 break;
             } catch (RuntimeException ex) {
-                fail(row, "send failed: " + rootMessage(ex));
+                fail(row, new Failure("send_failed", "send failed: " + rootMessage(ex)), span);
             }
         }
 
@@ -106,17 +121,19 @@ public class OutboxRelay {
         long deadline = System.nanoTime() + props.confirmTimeout().toNanos();
         int published = 0;
         for (InFlight f : inFlight) {
-            String error = awaitConfirm(f.correlation(), deadline);
-            if (error == null) {
+            Failure failure = awaitConfirm(f.correlation(), deadline);
+            if (failure == null) {
                 f.row().markPublished(Instant.now());
                 published++;
                 publishedCounter.increment();
-                try (RequestId.Scope ignored = RequestId.scope(requestIdOf(f.row()))) {
+                try (Tracer.SpanInScope ignored = tracing.inScope(f.span());
+                     RequestId.Scope ignored2 = RequestId.scope(requestIdOf(f.row()))) {
                     log.info("Outbox: published {} eventId={} bookingRef={} afterFailedAttempts={}",
                             f.row().getRoutingKey(), f.row().getEventId(), f.row().getAggregateRef(), f.row().getAttempts());
                 }
+                f.span().end();
             } else {
-                fail(f.row(), error);
+                fail(f.row(), failure, f.span());
             }
         }
         return published; // dirty checking writes published_at / attempts / last_error at commit
@@ -149,45 +166,59 @@ public class OutboxRelay {
     }
 
     /** @return null when the broker acked a routed message, otherwise why it counts as a failure */
-    private String awaitConfirm(CorrelationData correlation, long deadlineNanos) {
+    private Failure awaitConfirm(CorrelationData correlation, long deadlineNanos) {
         try {
             CorrelationData.Confirm confirm = correlation.getFuture()
                     .get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
             // With mandatory=true the broker sends basic.return BEFORE the ack, so getReturned() is already set.
             ReturnedMessage returned = correlation.getReturned();
             if (returned != null) {
-                return "unroutable: " + returned.getReplyCode() + " " + returned.getReplyText()
-                        + " (exchange=" + returned.getExchange() + ", routingKey=" + returned.getRoutingKey() + ")";
+                return new Failure("unroutable", "unroutable: " + returned.getReplyCode() + " " + returned.getReplyText()
+                        + " (exchange=" + returned.getExchange() + ", routingKey=" + returned.getRoutingKey() + ")");
             }
-            return confirm.ack() ? null : "nack: " + confirm.reason();
+            return confirm.ack() ? null : new Failure("nack", "nack: " + confirm.reason());
         } catch (TimeoutException ex) {
-            return "no publisher confirm within " + props.confirmTimeout();
+            return new Failure("confirm_timeout", "no publisher confirm within " + props.confirmTimeout());
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return "interrupted while waiting for the publisher confirm";
+            return new Failure("interrupted", "interrupted while waiting for the publisher confirm");
         } catch (ExecutionException ex) {
-            return "confirm failed: " + rootMessage(ex);
+            return new Failure("confirm_failed", "confirm failed: " + rootMessage(ex));
         }
     }
 
-    private void fail(OutboxEvent row, String error) {
+    /**
+     * Counts a failed attempt and schedules the retry. The span (null for rows of a batch cut short by an
+     * unreachable broker, which were not attempted) records only the failure type, not the broker's text.
+     */
+    private void fail(OutboxEvent row, Failure failure, Span span) {
         Instant now = Instant.now();
         Duration backoff = props.backoffFor(row.getAttempts() + 1);
-        row.markFailed(error, now, backoff);
+        row.markFailed(failure.message(), now, backoff);
         failureCounter.increment();
-        try (RequestId.Scope ignored = RequestId.scope(requestIdOf(row))) {
+        try (Tracer.SpanInScope ignored = span == null ? null : tracing.inScope(span);
+             RequestId.Scope ignored2 = RequestId.scope(requestIdOf(row))) {
             log.warn("Outbox: {} eventId={} bookingRef={} not published (failed attempt {}), retry in {}: {}",
-                    row.getRoutingKey(), row.getEventId(), row.getAggregateRef(), row.getAttempts(), backoff, error);
+                    row.getRoutingKey(), row.getEventId(), row.getAggregateRef(), row.getAttempts(), backoff, failure.message());
+        }
+        if (span != null) {
+            Spans.markError(span, failure.type());
+            span.end();
+        }
+    }
+
+    /** The headers stored with the row (x-request-id, traceparent); empty if unreadable (they only serve correlation). */
+    private Map<String, String> storedHeaders(OutboxEvent row) {
+        try {
+            return jsonMapper.readValue(row.getHeaders(), HEADERS_TYPE);
+        } catch (RuntimeException ex) {
+            return Map.of();
         }
     }
 
     /** The x-request-id stored with the row (null if none or unreadable: it is only used for logging here). */
     private String requestIdOf(OutboxEvent row) {
-        try {
-            return RequestId.sanitize(jsonMapper.readValue(row.getHeaders(), HEADERS_TYPE).get(RequestId.AMQP_HEADER));
-        } catch (RuntimeException ex) {
-            return null;
-        }
+        return RequestId.sanitize(storedHeaders(row).get(RequestId.AMQP_HEADER));
     }
 
     private static String rootMessage(Throwable ex) {
@@ -198,6 +229,10 @@ public class OutboxRelay {
         return root.getClass().getSimpleName() + (root.getMessage() == null ? "" : ": " + root.getMessage());
     }
 
-    private record InFlight(OutboxEvent row, CorrelationData correlation) {
+    private record InFlight(OutboxEvent row, CorrelationData correlation, Span span) {
+    }
+
+    /** Why an attempt failed: a fixed type (span error.type, bounded) and the detailed message (last_error, logs). */
+    private record Failure(String type, String message) {
     }
 }

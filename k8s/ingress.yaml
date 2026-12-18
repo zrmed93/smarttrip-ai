@@ -15,6 +15,10 @@
 # limit-req-status-code: "429" in the controller ConfigMap so clients get 429 as with the compose gateway.
 # Security headers: sent by the frontend container (frontend/security-headers.conf) and by Helmet
 # in ai-service, because ingress-nginx disables header snippet annotations by default.
+# Tracing: the compose gateway drops client traceparent / tracestate / baggage headers so traces start
+# at the services. With ingress-nginx do the same in the controller ConfigMap (cluster-wide, as snippets
+# are off): enable-opentelemetry: "false" (the default) and a proxy-set-headers ConfigMap that sets
+# traceparent, tracestate and baggage to "".
 #
 # Local cluster: add "127.0.0.1 smarttrip.local" to your hosts file.
 # TLS: add a "tls:" block with a cert-manager issuer for a real domain, then enable HSTS

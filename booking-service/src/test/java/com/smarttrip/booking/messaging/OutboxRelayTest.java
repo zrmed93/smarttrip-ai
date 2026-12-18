@@ -1,5 +1,6 @@
 package com.smarttrip.booking.messaging;
 
+import com.smarttrip.booking.observability.OutboxTracing;
 import com.smarttrip.booking.config.MessagingProperties;
 import com.smarttrip.booking.config.OutboxProperties;
 import com.smarttrip.booking.entity.OutboxEvent;
@@ -60,7 +61,7 @@ class OutboxRelayTest {
         repository = mock(OutboxEventRepository.class);
         rabbit = mock(RabbitTemplate.class);
         meterRegistry = new SimpleMeterRegistry();
-        relay = new OutboxRelay(repository, rabbit, MESSAGING, PROPS, JsonMapper.builder().build(), meterRegistry);
+        relay = new OutboxRelay(repository, rabbit, MESSAGING, PROPS, JsonMapper.builder().build(), meterRegistry, OutboxTracing.noop());
     }
 
     @Test

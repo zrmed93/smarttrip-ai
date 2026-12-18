@@ -146,6 +146,8 @@ npm run start:dev
 
 ai-service reads `ai-service/.env` automatically (not the root `.env`). Ready when you see `Nest application successfully started`. It listens on **http://localhost:3000** (health: http://localhost:3000/api/ai/health).
 
+Traces (optional): `docker compose --profile observability up -d tempo grafana`, then set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces` in `ai-service/.env` and in booking-service's environment (e.g. the IDE run configuration). Without it, nothing is exported and the logs stay quiet.
+
 ### 4. Run the frontend (terminal 4)
 
 ```bash
@@ -218,7 +220,7 @@ In the RabbitMQ dashboard (http://localhost:15672 → *Queues*), look at:
 docker compose logs booking-service ai-service | grep <the X-Request-Id>
 ```
 
-### 6. Metrics and dashboard (optional)
+### 6. Metrics, traces and dashboard (optional)
 
 ```bash
 docker compose --profile observability up -d
@@ -228,6 +230,20 @@ docker compose --profile observability up -d
 - **Prometheus**: http://localhost:9090. *Status → Targets* should list booking-service, ai-service, rabbitmq and rabbitmq-queues as UP. *Alerts* lists the alert rules.
 
 Panels for Gemini calls, RAG and events stay empty until the first chat or booking after a restart.
+
+**See one booking as a trace.** The same profile starts Grafana Tempo. Every log line also carries the trace id (`[req=… trace=…]`).
+
+1. Make a booking (or a chat turn) and copy its `X-Request-Id` from DevTools.
+2. In Grafana open **Explore**, pick the **Tempo** data source, choose *TraceQL* and run:
+   ```
+   { span.smarttrip.request_id = "<the X-Request-Id>" }
+   ```
+   Or paste the `trace=` id from a log line into the *Trace ID* field.
+3. Open the trace: the HTTP request, the outbox publish, ai-service's consumer with its database and Gemini spans, the `booking.briefed` publish and booking-service's listener, all in one tree. Spans hold ids, routes, outcomes and token counts, never chat text or model output.
+
+Tempo indexes new spans after a few seconds; search again if the trace is not there yet. *Explore → Tempo → Service Graph* shows the services and their call rates.
+
+**Running without the profile?** Tracing still works (trace ids in the logs) and spans are simply dropped. booking-service then logs a periodic `Failed to export spans` error; add `TRACING_EXPORT_ENABLED=false` to `.env` to silence it.
 
 ---
 

@@ -1,0 +1,22 @@
+apiVersion: 1
+
+# Traces from booking-service and ai-service (OpenTelemetry -> OTLP/HTTP -> Tempo).
+# Find a request's trace in Explore with TraceQL: { span.smarttrip.request_id = "<X-Request-Id>" }
+# Spans carry ids and outcomes only: never prompts, model output or user text.
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false
+    jsonData:
+      # Service graph and RED metrics produced by Tempo's metrics-generator (remote-written to Prometheus).
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+      search:
+        hide: false
+      tracesToMetrics:
+        datasourceUid: prometheus

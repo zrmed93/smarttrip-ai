@@ -1,6 +1,7 @@
 package com.smarttrip.booking.messaging;
 
 import com.smarttrip.booking.entity.OutboxEvent;
+import com.smarttrip.booking.observability.OutboxTracing;
 import com.smarttrip.booking.observability.RequestId;
 import com.smarttrip.booking.repository.OutboxEventRepository;
 import org.slf4j.Logger;
@@ -19,6 +20,9 @@ import java.util.UUID;
  * Records an integration event in outbox_events inside the CURRENT transaction (MANDATORY: calling it
  * without one is a bug). If the business transaction rolls back, the event row goes with it; if it
  * commits, OutboxRelay delivers the event even if RabbitMQ is down right now.
+ * <p>
+ * The relay publishes later, on a scheduler thread, so the request's correlation travels with the row
+ * (outbox_events.headers): x-request-id and the W3C traceparent of the current span.
  */
 @Component
 public class OutboxWriter {
@@ -27,10 +31,12 @@ public class OutboxWriter {
 
     private final OutboxEventRepository repository;
     private final JsonMapper jsonMapper;
+    private final OutboxTracing tracing;
 
-    public OutboxWriter(OutboxEventRepository repository, JsonMapper jsonMapper) {
+    public OutboxWriter(OutboxEventRepository repository, JsonMapper jsonMapper, OutboxTracing tracing) {
         this.repository = repository;
         this.jsonMapper = jsonMapper;
+        this.tracing = tracing;
     }
 
     /**
@@ -45,6 +51,7 @@ public class OutboxWriter {
         if (requestId != null) {
             headers.put(RequestId.AMQP_HEADER, requestId);
         }
+        headers.putAll(tracing.currentTraceHeaders());
         OutboxEvent row = repository.save(OutboxEvent.pending(eventId, eventType, routingKey, aggregateRef,
                 jsonMapper.writeValueAsString(payload), jsonMapper.writeValueAsString(headers), Instant.now()));
         log.info("Outbox: recorded {} eventId={} bookingRef={} requestId={}", routingKey, eventId, aggregateRef, requestId);

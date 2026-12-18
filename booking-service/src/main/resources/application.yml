@@ -40,6 +40,11 @@ spring:
     connection-timeout: 5s
     template:
       mandatory: true
+    listener:
+      simple:
+        # One CONSUMER span per message, continuing the traceparent ai-service sent with booking.briefed.
+        # (The outbox relay creates its own PRODUCER spans: the template observation stays off.)
+        observation-enabled: true
 
   sql:
     init:
@@ -75,10 +80,11 @@ smarttrip:
 logging:
   pattern:
     # Inserted into Spring Boot's console pattern: the X-Request-Id of the request or message being
-    # handled (MDC "requestId", set by RequestIdFilter and the AMQP listeners), e.g. [req=7f3c...].
-    correlation: "[req=%X{requestId:-}] "
+    # handled (MDC "requestId", set by RequestIdFilter and the AMQP listeners) and the OpenTelemetry trace id
+    # (MDC "traceId", set by Micrometer Tracing), e.g. [req=7f3c... trace=4bf92f35...].
+    correlation: "[req=%X{requestId:-} trace=%X{traceId:-}] "
   # JSON logs for a log collector: LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs (or logstash). The MDC
-  # requestId becomes a field of every line.
+  # requestId, traceId and spanId become fields of every line.
   level:
     com.smarttrip.booking: ${LOG_LEVEL:INFO}
     # Uncomment while debugging:
@@ -118,3 +124,36 @@ management:
       # Real histogram buckets, so Grafana can compute p95 latency with histogram_quantile().
       percentiles-histogram:
         "[http.server.requests]": true
+  # Metrics are scraped by Prometheus (/actuator/prometheus); never pushed over OTLP.
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  # Distributed tracing: Micrometer Tracing over OpenTelemetry (spring-boot-starter-opentelemetry).
+  # Spans go to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (OTLP/HTTP, e.g. http://tempo:4318/v1/traces; Spring Boot
+  # maps the standard OTEL_* variables). Unset: trace ids and propagation still work, nothing is exported.
+  tracing:
+    export:
+      # TRACING_ENABLED=false: no spans, no traceparent, no trace ids in logs.
+      enabled: ${TRACING_ENABLED:true}
+      otlp:
+        # TRACING_EXPORT_ENABLED=false: tracing stays on but nothing is sent (no collector running).
+        enabled: ${TRACING_EXPORT_ENABLED:true}
+    sampling:
+      # Share of NEW traces kept (parent-based: a sampled traceparent from upstream is always followed).
+      probability: ${TRACING_SAMPLE_RATIO:1.0}
+    propagation:
+      # W3C traceparent only (no B3, no baggage: baggage would forward arbitrary client data).
+      type: w3c
+  opentelemetry:
+    tracing:
+      export:
+        # Bounded so a missing collector costs nothing: spans are dropped, requests never wait.
+        timeout: 5s
+        otlp:
+          timeout: 5s
+          connect-timeout: 2s
+  observations:
+    enable:
+      # Outbox relay polls are not traces (each publish attempt gets its own span in the booking's trace).
+      "[tasks.scheduled]": false

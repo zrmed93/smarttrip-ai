@@ -4,15 +4,18 @@ import com.rabbitmq.client.Channel;
 import com.smarttrip.booking.event.BookingBriefedEvent;
 import com.smarttrip.booking.exception.ResourceNotFoundException;
 import com.smarttrip.booking.observability.RequestId;
+import com.smarttrip.booking.observability.Spans;
 import com.smarttrip.booking.service.BookingBriefingService;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Tracer;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
@@ -34,6 +37,10 @@ import java.util.stream.Collectors;
  * <p>
  * Each message is handled inside its x-request-id (MDC), and its outcome is counted in
  * smarttrip_events_consumed_total{event="booking.briefed", outcome=processed|duplicate|malformed|failed}.
+ * <p>
+ * Tracing: the listener container's observation (spring.rabbitmq.listener.simple.observation-enabled) opens a
+ * CONSUMER span that continues the traceparent ai-service sent, so the stored briefing closes the trace started
+ * by POST /api/core/bookings. This class tags that span with the ids and the outcome (malformed / failed: ERROR).
  */
 @Component
 public class BookingBriefedListener {
@@ -47,25 +54,28 @@ public class BookingBriefedListener {
     private final Validator validator;
     private final long baseBackoffMs;
     private final MeterRegistry meterRegistry;
+    private final Tracer tracer;
 
     @Autowired
     public BookingBriefedListener(BookingBriefingService briefingService, JsonMapper jsonMapper, Validator validator,
-                                  MeterRegistry meterRegistry) {
-        this(briefingService, jsonMapper, validator, meterRegistry, 200);
+                                  MeterRegistry meterRegistry, ObjectProvider<Tracer> tracer) {
+        this(briefingService, jsonMapper, validator, meterRegistry, tracer.getIfAvailable(() -> Tracer.NOOP), 200);
     }
 
     BookingBriefedListener(BookingBriefingService briefingService, JsonMapper jsonMapper, Validator validator,
-                           MeterRegistry meterRegistry, long baseBackoffMs) {
+                           MeterRegistry meterRegistry, Tracer tracer, long baseBackoffMs) {
         this.briefingService = briefingService;
         this.jsonMapper = jsonMapper;
         this.validator = validator;
         this.meterRegistry = meterRegistry;
+        this.tracer = tracer;
         this.baseBackoffMs = baseBackoffMs;
     }
 
     @RabbitListener(queues = "${smarttrip.messaging.booking-briefed-queue}", ackMode = "MANUAL")
     public void onMessage(Message message, Channel channel) throws IOException {
         String requestId = RequestId.sanitize(message.getMessageProperties().getHeaders().get(RequestId.AMQP_HEADER));
+        Spans.tagCurrent(tracer, Spans.REQUEST_ID, requestId);
         try (RequestId.Scope ignored = RequestId.scope(requestId)) {
             handle(message, channel, requestId);
         }
@@ -82,6 +92,7 @@ public class BookingBriefedListener {
             log.error("Malformed booking.briefed messageId={} requestId={}: {}; dead-lettering", messageId, requestId, ex.getMessage());
             channel.basicReject(tag, false);
             count("malformed");
+            Spans.markCurrentError(tracer, "MalformedJson");
             return;
         }
 
@@ -94,8 +105,12 @@ public class BookingBriefedListener {
             log.error("Invalid booking.briefed messageId={} requestId={}: {}; dead-lettering", messageId, requestId, details);
             channel.basicReject(tag, false);
             count("malformed");
+            Spans.markCurrentError(tracer, "InvalidEvent");
             return;
         }
+
+        Spans.tagCurrent(tracer, Spans.EVENT_ID, event.eventId().toString());
+        Spans.tagCurrent(tracer, Spans.BOOKING_REF, event.bookingRef().toString());
 
         try {
             BookingBriefingService.Outcome outcome = applyWithRetry(event);
@@ -108,16 +123,19 @@ public class BookingBriefedListener {
                     event.eventId(), event.bookingRef());
             channel.basicReject(tag, false);
             count("failed");
+            Spans.markCurrentError(tracer, "BookingNotFound");
         } catch (RuntimeException ex) {
             log.error("booking.briefed eventId={} bookingRef={}: processing failed after {} attempts; dead-lettering",
                     event.eventId(), event.bookingRef(), MAX_ATTEMPTS, ex);
             channel.basicReject(tag, false);
             count("failed");
+            Spans.markCurrentError(tracer, ex.getClass().getSimpleName());
         }
     }
 
     /** Same metric and outcomes as ai-service's consumer, so one Grafana query covers both. */
     private void count(String outcome) {
+        Spans.tagCurrent(tracer, Spans.OUTCOME, outcome);
         Counter.builder("smarttrip.events.consumed")
                 .description("Integration events consumed (malformed and failed ones are dead-lettered)")
                 .tag("event", EVENT)

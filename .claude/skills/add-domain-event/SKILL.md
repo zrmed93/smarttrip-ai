@@ -29,7 +29,7 @@ If any of these are unclear, ask the user.
 1. Add a `record` in `event/` with `UUID eventId` plus the payload fields. Javadoc: exchange, routing key, idempotency key.
 2. Add the queue and routing-key names to `MessagingProperties` and to `application.yml` under `smarttrip.messaging`.
 3. In `RabbitMqConfig`, declare the durable queue with `deadLetterExchange(smarttrip.dlx)` and `deadLetterRoutingKey(<key>.dead)`, bind it to `smarttrip.events`, and bind the DLQ to `smarttrip.dlx` with `<key>.dead`. Update the topology comment.
-4. Record the event from the `@Transactional` service method through the Transactional Outbox. Add a method to `BookingEventPublisher` (or a sibling `<Aggregate>EventPublisher`) that calls `OutboxWriter.append(eventId, "<Aggregate><PastTenseVerb>", routingKey, businessRef, event)`. The row commits or rolls back with the business change. `OutboxRelay` publishes it unchanged, with messageId = eventId, PERSISTENT, header `eventType`, `x-request-id`, no `__TypeId__`, confirms and `mandatory=true`. The relay needs no per-event code.
+4. Record the event from the `@Transactional` service method through the Transactional Outbox. Add a method to `BookingEventPublisher` (or a sibling `<Aggregate>EventPublisher`) that calls `OutboxWriter.append(eventId, "<Aggregate><PastTenseVerb>", routingKey, businessRef, event)`. The row commits or rolls back with the business change. `OutboxRelay` publishes it unchanged, with messageId = eventId, PERSISTENT, header `eventType`, `x-request-id`, `traceparent` (OutboxWriter stores the request's trace context, the relay's publish span continues it), no `__TypeId__`, confirms and `mandatory=true`. The relay needs no per-event code.
 5. Never call `RabbitTemplate` from business code, and never use `@TransactionalEventListener(AFTER_COMMIT)` publishing: that loses the event if the broker is down.
 
 ## 2. ai-service (consumer)
@@ -40,12 +40,14 @@ If any of these are unclear, ask the user.
 4. Add a consumer modelled on `BookingConfirmedConsumer`: register a `ChannelSetup` with `AmqpConnection` from the constructor and call `assertEventQueue`. Assert **the same queue arguments** as booking-service, use prefetch, `noAck: false`, ack on success or duplicate, and `nack(msg, false, false)` on malformed JSON, schema failure or processing failure. Never requeue=true.
 5. Register the handler and consumer in `RabbitMqModule`. Expose connection status in health if it's a new connection.
 6. Log `eventId` plus the business ref on every outcome line.
+7. Tracing: run the handler inside `withSpan('process <routingKey>', { kind: SpanKind.CONSUMER, parent: extractTraceContext(msg.properties.headers), attributes })` (src/tracing/spans.ts), set `smarttrip.event_id`, `smarttrip.booking_ref` (or the business ref) and `smarttrip.outcome`, and use `markError(span, error, '<BoundedType>')`. Never put payload fields that carry user or model text on the span. In a Java `@RabbitListener` the span comes from Spring (observation-enabled); tag it with `Spans.tagCurrent` / `Spans.markCurrentError`. `AmqpConnection.publish` already injects `traceparent`.
 
 ## 3. Tests (required)
 
 - booking-service unit test: the service publishes exactly one event with the correct fields, and none on rollback or validation failure.
 - booking-service IT (Testcontainers): the message arrives on the queue with messageId = eventId (the relay is asynchronous: wait for it), and the outbox row is marked published.
 - ai-service: happy path; duplicate delivery returns the "already" outcome with no second side effect; an invalid payload is nacked without requeue.
+- Tracing (ai-service, `installTestTracing()` from src/testing/tracing.ts): the consumer span continues an upstream `traceparent`, and no payload text appears in any span.
 
 ## 4. Verify and document
 

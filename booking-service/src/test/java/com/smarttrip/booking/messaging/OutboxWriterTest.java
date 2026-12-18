@@ -1,5 +1,6 @@
 package com.smarttrip.booking.messaging;
 
+import com.smarttrip.booking.observability.OutboxTracing;
 import com.smarttrip.booking.entity.OutboxEvent;
 import com.smarttrip.booking.observability.RequestId;
 import com.smarttrip.booking.repository.OutboxEventRepository;
@@ -19,7 +20,7 @@ class OutboxWriterTest {
 
     private final OutboxEventRepository repository = mock(OutboxEventRepository.class);
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
-    private final OutboxWriter writer = new OutboxWriter(repository, jsonMapper);
+    private final OutboxWriter writer = new OutboxWriter(repository, jsonMapper, OutboxTracing.noop());
 
     OutboxWriterTest() {
         when(repository.save(any(OutboxEvent.class))).thenAnswer(inv -> inv.getArgument(0));

@@ -225,7 +225,7 @@ export class MetricsService implements LlmObserver, OnModuleInit {
 }
 
 /** "/api/ai/chat", "/api/core/wallets/:userId" style template; never the raw URL (unbounded label values). */
-function routeTemplate(req: Request): string {
+export function routeTemplate(req: Request): string {
   const route = (req as Request & { route?: { path?: unknown } }).route;
   return typeof route?.path === 'string' ? `${req.baseUrl ?? ''}${route.path}` : 'UNMATCHED';
 }

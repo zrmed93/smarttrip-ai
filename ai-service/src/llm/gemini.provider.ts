@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import type { Span } from '@opentelemetry/api';
 import {
   embedMany,
   generateObject,
@@ -14,6 +15,7 @@ import { CircuitOpenError, isTimeout, type DependencyBreaker } from '../common/c
 import type { AppConfig } from '../config/app-config.js';
 import type { LlmObserver, LlmOperation, LlmOutcome, LlmTokenUsage } from '../metrics/metrics.service.js';
 import { FallbackMockProvider } from './fallback-mock.provider.js';
+import { endLlmSpan, inSpan, startLlmSpan } from './llm-tracing.js';
 import type {
   ChatStreamRequest,
   EmbeddingPurpose,
@@ -42,7 +44,9 @@ export interface GeminiModels {
  *                          would be written to, or searched against, the real RAG store.
  *
  * Each call is reported to the LlmObserver (smarttrip_llm_* metrics): latency, outcome
- * (success / error / fallback / circuit_open) and token usage.
+ * (success / error / fallback / circuit_open) and token usage, and traced as a CLIENT span
+ * ("chat gemini-3.5-flash", see llm-tracing.ts) with the same outcome and token counts, never the
+ * prompt or the answer. The AI SDK's experimental_telemetry is not enabled for the same reason.
  */
 export class GeminiProvider implements LLMProviderStrategy {
   private readonly logger = new Logger(GeminiProvider.name);
@@ -88,6 +92,8 @@ export class GeminiProvider implements LLMProviderStrategy {
     let stream: ReadableStream<UIMessageChunk> | undefined;
     const started = performance.now();
     let usage: LlmTokenUsage | undefined;
+    // The span covers the whole streamed turn; tool calls (booking-service) run inside it.
+    const span = this.startSpan('chat');
 
     // The breaker samples the whole streamed turn: the promise settles when the stream ends.
     // DependencyBreaker invokes the thunk synchronously when it admits the call, so `stream`
@@ -101,7 +107,7 @@ export class GeminiProvider implements LLMProviderStrategy {
               if (settled) return;
               settled = true;
               clearTimeout(guard);
-              this.observe('chat', started, error === undefined ? 'success' : 'error', usage);
+              this.observe('chat', started, error === undefined ? 'success' : 'error', usage, span, error);
               if (error === undefined) resolve();
               else reject(error);
             };
@@ -109,26 +115,28 @@ export class GeminiProvider implements LLMProviderStrategy {
             const guard = setTimeout(() => settle(), totalMs + 5000);
             guard.unref();
 
-            const result = streamText({
-              model: this.models.chat,
-              instructions,
-              messages,
-              tools,
-              stopWhen: stepCountIs(maxSteps),
-              ...this.generationOptions,
-              // Each model round trip gets the LLM budget; a hung step ends the turn instead of the spinner running forever.
-              timeout: { stepMs: this.config.timeoutMs, totalMs },
-              onError: ({ error }) => {
-                this.logger.error(`streamText failed: ${describe(error)}`);
-                settle(error);
-              },
-              onFinish: (event) => {
-                usage = event.totalUsage;
-                settle();
-              },
-              // Timeouts end the stream through onAbort: they count as failures, other aborts do not.
-              onAbort: ({ reason }) => settle(isTimeout(reason) ? reason : undefined),
-            });
+            const result = inSpan(span, () =>
+              streamText({
+                model: this.models.chat,
+                instructions,
+                messages,
+                tools,
+                stopWhen: stepCountIs(maxSteps),
+                ...this.generationOptions,
+                // Each model round trip gets the LLM budget; a hung step ends the turn instead of the spinner running forever.
+                timeout: { stepMs: this.config.timeoutMs, totalMs },
+                onError: ({ error }) => {
+                  this.logger.error(`streamText failed: ${describe(error)}`);
+                  settle(error);
+                },
+                onFinish: (event) => {
+                  usage = event.totalUsage;
+                  settle();
+                },
+                // Timeouts end the stream through onAbort: they count as failures, other aborts do not.
+                onAbort: ({ reason }) => settle(isTimeout(reason) ? reason : undefined),
+              }),
+            );
             stream = result.toUIMessageStream({
               onError: (error) => `The AI assistant is temporarily unavailable (${describe(error)}).`,
             });
@@ -137,7 +145,7 @@ export class GeminiProvider implements LLMProviderStrategy {
       .catch(() => undefined); // outcome already logged; it only feeds the breaker
 
     if (stream) return stream;
-    this.observe('chat', started, 'circuit_open');
+    this.observe('chat', started, 'circuit_open', undefined, span);
     this.logger.warn('Gemini circuit open: answering chat with FallbackMockProvider');
     return this.offline.streamChat(request);
   }
@@ -151,23 +159,26 @@ export class GeminiProvider implements LLMProviderStrategy {
     fallback,
   }: StructuredRequest<T>): Promise<T> {
     const started = performance.now();
+    const span = this.startSpan('structured');
     try {
       const { object, usage } = await this.breaker.execute(() =>
-        generateObject({
-          model: this.models.chat,
-          instructions,
-          prompt,
-          schema,
-          schemaName,
-          schemaDescription,
-          ...this.generationOptions,
-          timeout: this.config.timeoutMs,
-        }),
+        inSpan(span, () =>
+          generateObject({
+            model: this.models.chat,
+            instructions,
+            prompt,
+            schema,
+            schemaName,
+            schemaDescription,
+            ...this.generationOptions,
+            timeout: this.config.timeoutMs,
+          }),
+        ),
       );
-      this.observe('structured', started, 'success', usage);
+      this.observe('structured', started, 'success', usage, span);
       return object as T;
     } catch (error) {
-      this.observe('structured', started, error instanceof CircuitOpenError ? 'circuit_open' : 'fallback');
+      this.observe('structured', started, error instanceof CircuitOpenError ? 'circuit_open' : 'fallback', undefined, span, error);
       // Degrade instead of breaking the user flow: the fallback is computed by business logic from real data.
       this.logger.warn(
         error instanceof CircuitOpenError
@@ -224,18 +235,25 @@ export class GeminiProvider implements LLMProviderStrategy {
   /** Runs a call and reports it: success with its token usage, or error / circuit_open (the error is rethrown). */
   private async measure<R>(operation: LlmOperation, call: () => Promise<R>, usageOf: (result: R) => LlmTokenUsage): Promise<R> {
     const started = performance.now();
+    const span = this.startSpan(operation);
     try {
-      const result = await call();
-      this.observe(operation, started, 'success', usageOf(result));
+      const result = await inSpan(span, call);
+      this.observe(operation, started, 'success', usageOf(result), span);
       return result;
     } catch (error) {
-      this.observe(operation, started, error instanceof CircuitOpenError ? 'circuit_open' : 'error');
+      this.observe(operation, started, error instanceof CircuitOpenError ? 'circuit_open' : 'error', undefined, span, error);
       throw error;
     }
   }
 
-  private observe(operation: LlmOperation, started: number, outcome: LlmOutcome, usage?: LlmTokenUsage): void {
+  private startSpan(operation: LlmOperation): Span {
+    return startLlmSpan(operation, operation === 'embed' ? this.config.embeddingModel : this.config.chatModel);
+  }
+
+  /** Reports the call to the metrics observer and ends its span with the same outcome. */
+  private observe(operation: LlmOperation, started: number, outcome: LlmOutcome, usage?: LlmTokenUsage, span?: Span, error?: unknown): void {
     this.observer.observeLlmCall(operation, outcome, (performance.now() - started) / 1000, usage);
+    if (span) endLlmSpan(span, outcome, usage, error);
   }
 }
 
