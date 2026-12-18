@@ -16,7 +16,19 @@
   "graphTooltip": 1,
   "description": "booking-service + ai-service + RabbitMQ. Metrics: Micrometer (booking-service), prom-client (ai-service), rabbitmq_prometheus.",
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "traceId",
+        "label": "Trace ID",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0
+      }
+    ]
   },
   "annotations": {
     "list": []
@@ -1298,6 +1310,165 @@
       }
     },
     {
+      "id": 28,
+      "type": "row",
+      "title": "Traces (OpenTelemetry → Tempo)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "panels": []
+    },
+    {
+      "id": 29,
+      "type": "nodeGraph",
+      "title": "Service map (who calls whom)",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "description": "Built by Tempo from the traces: each box is a service (or Postgres / RabbitMQ), each arrow a call with its rate and latency.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "queryType": "serviceMap"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Slowest steps (p95 span duration)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "95% of these steps finish faster than the line. Computed by Tempo from every span.",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 46
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "topk(8, histogram_quantile(0.95, sum by (le, service, span_name) (rate(traces_spanmetrics_latency_bucket{span_kind=~\"SPAN_KIND_SERVER|SPAN_KIND_CONSUMER|SPAN_KIND_CLIENT|SPAN_KIND_PRODUCER\"}[5m]))))",
+          "legendFormat": "{{service}}: {{span_name}}"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "table",
+      "title": "Recent traces (copy a Trace ID into the timeline below)",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "description": "Latest requests seen by Tempo. Duration is the whole journey across both services.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 55
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "queryType": "traceql",
+          "tableType": "traces",
+          "limit": 20,
+          "query": "{ resource.service.name =~ \"booking-service|ai-service\" }"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Trace ID"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show this trace below",
+                    "url": "/d/smarttrip-overview?var-traceId=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 32,
+      "type": "traces",
+      "title": "Trace timeline: $traceId",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "description": "Each bar is one step of the request and how long it took. Click a bar for its details.",
+      "gridPos": {
+        "h": 16,
+        "w": 24,
+        "x": 0,
+        "y": 63
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "queryType": "traceId",
+          "query": "$traceId"
+        }
+      ]
+    },
+    {
       "id": 23,
       "type": "row",
       "title": "Runtime",
@@ -1306,7 +1477,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 45
+        "y": 71
       },
       "panels": []
     },
@@ -1323,7 +1494,7 @@
         "h": 7,
         "w": 6,
         "x": 0,
-        "y": 46
+        "y": 72
       },
       "targets": [
         {
@@ -1384,7 +1555,7 @@
         "h": 7,
         "w": 6,
         "x": 6,
-        "y": 46
+        "y": 72
       },
       "targets": [
         {
@@ -1445,7 +1616,7 @@
         "h": 7,
         "w": 6,
         "x": 12,
-        "y": 46
+        "y": 72
       },
       "targets": [
         {
@@ -1506,7 +1677,7 @@
         "h": 7,
         "w": 6,
         "x": 18,
-        "y": 46
+        "y": 72
       },
       "targets": [
         {
